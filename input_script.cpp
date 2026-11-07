@@ -21,6 +21,11 @@
 //
 //   types text into the USB serial port the PC has open (escapes as UART).
 //
+//     <when> USBSERFILE <file>
+//
+//   sends a file's raw contents through that port, as UARTFILE does on
+//   UART-B.
+//
 //     <when> SNAP <file>
 //
 //   writes the next frame the display shows to <file>, raw like last_fb.rgba
@@ -53,7 +58,7 @@
 
 namespace {
 
-enum class Key { Power, VolUp, VolDown, Uart, UartFile, UsbSer, Tap, Snap };
+enum class Key { Power, VolUp, VolDown, Uart, UartFile, UsbSer, UsbSerFile, Tap, Snap };
 
 struct Event {
   uint64_t at_us = 0;   // press time
@@ -79,6 +84,7 @@ const char *key_name(Key k) {
   case Key::Uart: return "UART";
   case Key::UartFile: return "UARTFILE";
   case Key::UsbSer: return "USBSER";
+  case Key::UsbSerFile: return "USBSERFILE";
   case Key::Tap: return "TAP";
   case Key::Snap: return "SNAP";
   default: return "VOL-";
@@ -102,6 +108,7 @@ bool parse_key(const std::string &tok, Key *out) {
   if (s == "UART") { *out = Key::Uart; return true; }
   if (s == "UARTFILE") { *out = Key::UartFile; return true; }
   if (s == "USBSER") { *out = Key::UsbSer; return true; }
+  if (s == "USBSERFILE") { *out = Key::UsbSerFile; return true; }
   if (s == "TAP" || s == "T") { *out = Key::Tap; return true; }
   if (s == "SNAP") { *out = Key::Snap; return true; }
   return false;
@@ -191,7 +198,7 @@ bool parse_text(const std::string &text) {
     }
 
     if (ev.key == Key::Uart || ev.key == Key::UartFile || ev.key == Key::UsbSer ||
-        ev.key == Key::Snap) {
+        ev.key == Key::UsbSerFile || ev.key == Key::Snap) {
       // Everything after the keyword is the payload; keep interior spacing.
       size_t kpos = raw.find(tok[1]);
       std::string rest = (kpos == std::string::npos)
@@ -297,13 +304,28 @@ void input_script_tick(EmuState &state) {
     // UART events are one-shot: push the bytes into UART_B's receive FIFO
     // (index 1 = UART_B, the port payloads use for their debug console) and
     // retire the event immediately.
-    if (ev.key == Key::UsbSer) {
+    if (ev.key == Key::UsbSer || ev.key == Key::UsbSerFile) {
       if (now >= ev.at_us && !ev.pressed) {
-        for (unsigned char ch : ev.data)
+        std::string bytes = ev.data;
+        if (ev.key == Key::UsbSerFile) {
+          // A file's raw contents, for sending a file to the payload.
+          bytes.clear();
+          if (FILE *f = fopen(ev.data.c_str(), "rb")) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+              bytes.append(buf, n);
+            fclose(f);
+          } else {
+            fprintf(stderr, "[input-script] cannot open USBSERFILE '%s'\n",
+                    ev.data.c_str());
+          }
+        }
+        for (unsigned char ch : bytes)
           state.usb_serial_rx.push_back(ch);
         ev.pressed = ev.released = true;
         printf("[input-script] USB serial <- %zu byte(s) @%llu us (%zu/%zu)\n",
-               ev.data.size(), (unsigned long long)now, i + 1, g_events.size());
+               bytes.size(), (unsigned long long)now, i + 1, g_events.size());
         fflush(stdout);
         if (i == g_done) {
           g_done++;
