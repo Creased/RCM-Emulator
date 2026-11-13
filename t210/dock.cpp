@@ -255,6 +255,11 @@ void partner_vdm(const uint8_t *msg, uint32_t len) {
     // Nintendo dock vendor messages: [REQ, 0, 7E 05, rw, src, cmd, 0, ...]
     if (k != DOCK_NINTENDO || svid != 0x057E || len < 8 || !chip.nin_mode)
       return;
+    uint8_t clone = g_state ? g_state->dock_clone.load() : 0;
+    if (clone == 2 || (clone == 1 && (msg[6] == 0x01 || msg[6] == 0x20))) {
+      DLOG("dock clone: no answer to vendor message %02X\n", msg[6]);
+      return;
+    }
     uint8_t ncmd = msg[6];
     memset(chip.staged, 0, sizeof(chip.staged));
     uint8_t data[4] = {};
@@ -262,6 +267,9 @@ void partner_vdm(const uint8_t *msg, uint32_t len) {
     switch (ncmd) {
     case 0x16:                    // device state: what hwtest read
       data[0] = 0x00; data[1] = 0x00; data[2] = 0x1D; data[3] = 0x00;
+      size = 12;
+      break;
+    case 0x0B: case 0x18:         // read by HOS after the state; meaning unknown
       size = 12;
       break;
     case 0x01:                    // LED control
