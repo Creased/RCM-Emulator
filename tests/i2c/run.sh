@@ -20,8 +20,8 @@ for soc in erista mariko; do
     cat "$soc.log" >>"$LOG"
     [ "$status" = 0 ] || fail "emulator exit $status"
     for marker in 'normal and FIFO' 'independent packet NACKs' 'masking and W1C' \
-                  'TMP451 and MAX77620'; do
+                  'STMFTS normal and packet' 'TMP451 and MAX77620'; do
         grep -Fxq "[uartB] i2c $marker OK" "$soc.log" || fail "missing $marker"
     done
-    echo "  ok    $soc I2C4/6 NACKs, I2C1/5 reads and interrupt isolation"
+    echo "  ok    $soc I2C4/6 NACKs, I2C1/5 reads, I2C3 touch and interrupt isolation"
 done

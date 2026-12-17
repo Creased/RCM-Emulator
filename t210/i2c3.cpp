@@ -1,4 +1,5 @@
 #include "i2c3.h"
+#include "i2c_packet.h"
 #include "trace.h"
 #include "../emu_state.h"
 #include "memory_map.h"
@@ -65,10 +66,7 @@ constexpr uint8_t  FTS4_EV_MULTI_TOUCH_MOTION    = 0x05;
 constexpr uint8_t  FTS4_EV_CONTROLLER_READY      = 0x10;
 constexpr uint8_t  FTS4_EV_VENDOR                = 0x20;
 
-// ---- Tegra I²C packet header flags (mmio.h-style bit positions) ----
-constexpr uint32_t I2C_HEADER_CONT_XFER          = 1u << 15;
-constexpr uint32_t I2C_HEADER_REP_START          = 1u << 16;
-constexpr uint32_t I2C_HEADER_READ               = 1u << 19;
+constexpr uint8_t FTS4_ADDR = 0x49;
 
 // ---- I²C controller register offsets (within I2C3_BASE) ----
 constexpr uint32_t I2C_CNFG                = 0x00;
@@ -77,37 +75,17 @@ constexpr uint32_t I2C_CMD_DATA1           = 0x0C;
 constexpr uint32_t I2C_CMD_DATA2           = 0x10;
 constexpr uint32_t I2C_STATUS              = 0x1C;
 constexpr uint32_t I2C_TX_FIFO             = 0x50;
-constexpr uint32_t I2C_RX_FIFO             = 0x54;
-constexpr uint32_t I2C_PACKET_TRANSFER_STATUS = 0x58;
-constexpr uint32_t I2C_FIFO_CONTROL        = 0x5C;
-constexpr uint32_t I2C_FIFO_STATUS         = 0x60;
-constexpr uint32_t I2C_INT_STATUS          = 0x68;
-constexpr uint32_t I2C_CONFIG_LOAD         = 0x8C;
-
 constexpr uint32_t CNFG_CMD1_READ          = 1u << 6;   // 0=write, 1=read
 constexpr uint32_t CNFG_NORMAL_MODE_GO     = 1u << 9;
-constexpr uint32_t CNFG_PACKET_MODE_GO     = 1u << 10;
-constexpr uint32_t INT_STATUS_BUS_CLEAR_DONE = 1u << 11;
-
-// ---- I²C controller state ----
-uint8_t  slave_addr     = 0;     // 7-bit target slave
-bool     dir_read       = false; // last direction set via CMD_ADDR0 / packet header
-uint32_t cmd_data[2]    = {0};   // staged CMD_DATA1/CMD_DATA2 for normal-mode writes
-uint32_t last_cnfg      = 0;     // last value written to CNFG; the driver does a
-                                  // read-modify-write to set NORMAL_MODE_GO, so we
-                                  // must echo this back through i2c3_read.
-
-// Packet-mode header parser
-enum PktState { PKT_HDR_W1, PKT_HDR_W2, PKT_HDR_W3, PKT_PAYLOAD };
-PktState pkt_state      = PKT_HDR_W1;
-uint32_t pkt_size       = 0;     // expected payload bytes (size-1 from header word 2)
-uint32_t pkt_recv       = 0;     // payload bytes received so far
-bool     pkt_is_combined = false; // true if write phase of REP_START combined op (defer execute)
+// Normal-mode register staging is independent of the packet parser.
+uint8_t  slave_addr = 0;
+uint32_t cmd_data[2] = {};
+uint32_t last_cnfg = 0;
+I2cPacket packet(92); // Tegra210 I2C3, GIC SPI 92
 
 // FTS4 command/response buffers
 std::vector<uint8_t> tx_buf;     // accumulated TX bytes (cmd byte first)
 std::vector<uint8_t> rx_buf;     // staged RX bytes
-size_t               rx_pos = 0; // read pointer into rx_buf
 
 // FTS4 event stack (head = oldest event). Each entry is one 8-byte event.
 std::vector<std::array<uint8_t, 8>> ev_stack;
@@ -157,16 +135,12 @@ void pop_event_to(uint8_t *buf) {
 // Run the buffered TX as an FTS4 command; populate rx_buf for the read phase.
 void execute(EmuState *state, uint32_t expected_rx_size) {
   rx_buf.clear();
-  rx_pos = 0;
-  if (tx_buf.empty()) return;
-
-  uint8_t cmd = tx_buf[0];
-
-  if (slave_addr != 0x49) {
-    // Not the touchscreen — return zeros (no other slaves modelled on I²C3).
-    if (dir_read) rx_buf.assign(expected_rx_size ? expected_rx_size : 1, 0);
+  const bool dir_read = expected_rx_size != 0;
+  if (tx_buf.empty()) {
+    rx_buf.resize(expected_rx_size);
     return;
   }
+  uint8_t cmd = tx_buf[0];
 
   switch (cmd) {
   case FTS4_CMD_HW_REG_READ: { // 0xB6 — also HW_REG_WRITE
@@ -190,8 +164,6 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
         // touch_get_event_count: returns buf[1] >> 1
         uint8_t cnt = (uint8_t)ev_stack.size();
         rx_buf = {0x00, (uint8_t)(cnt << 1)};
-      } else {
-        rx_buf.assign(expected_rx_size ? expected_rx_size : 4, 0);
       }
     } else {
       // HW_REG_WRITE: tx_buf[1..2] = reg, tx_buf[3..] = value
@@ -204,6 +176,7 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
     break;
   }
   case FTS4_CMD_FB_REG_READ: { // 0xD0
+    if (!dir_read) break;
     // touch_get_fw_info() does two reads:
     //   1. cmd = {0xD0, 0x00, 0x60}; reads 3 bytes. Hekate then forms the
     //      next address as cmd[1] = buf[2]; cmd[2] = buf[1]; — i.e. the
@@ -233,11 +206,10 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
         break;
       }
     }
-    // Anything else: zero-pad to whatever the controller expects.
-    rx_buf.assign(expected_rx_size ? expected_rx_size : 4, 0);
     break;
   }
   case FTS4_CMD_VENDOR: { // 0xCF
+    if (dir_read) break;
     // touch_get_panel_vendor() sends one byte (FTS4_VENDOR_GPIO_STATE) and
     // waits for an FTS4_EV_VENDOR event whose status byte matches. The event
     // payload (tmp[2..]) carries gpio0/gpio1/gpio2, looked up against the
@@ -265,16 +237,24 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
   case FTS4_CMD_LATEST_EVENT:
   case FTS4_CMD_READ_ONE_EVENT:
   case FTS4_CMD_READ_ALL_EVENT: {
+    // A repeated START selects the command first. Only the read consumes
+    // events, whether the two phases arrive via CMD_DATA or TX_FIFO.
+    if (!dir_read) break;
     try_emit_pending_touch(state);
-    rx_buf.resize(8);
-    pop_event_to(rx_buf.data());
+    uint32_t count = cmd == FTS4_CMD_READ_ALL_EVENT
+                         ? (expected_rx_size + 7) / 8 : 1;
+    rx_buf.resize(count * 8);
+    for (uint32_t i = 0; i < count; ++i)
+      pop_event_to(rx_buf.data() + 8 * i);
     break;
   }
   case FTS4_CMD_SYSTEM_RESET:
+    if (dir_read) break;
     ev_stack.clear();
     push_controller_ready();
     break;
   case FTS4_CMD_CLEAR_EVENT_STACK:
+    if (dir_read) break;
     ev_stack.clear();
     break;
   case FTS4_CMD_MS_MT_SENSE_ON:
@@ -284,38 +264,42 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
   case FTS4_CMD_READ_STATUS:
   default:
     // Unmodelled writes are ACKed silently; unmodelled reads return zeros.
-    if (dir_read) rx_buf.assign(expected_rx_size ? expected_rx_size : 1, 0);
     break;
   }
 
+  // A short device reply must never expose the previous packet's tail.
+  rx_buf.resize(expected_rx_size, 0);
   TRACE("[i2c3] EXEC slave=0x%02X dir=%c cmd=0x%02X tx=%zuB rx=%zuB stack=%zu\n",
-         slave_addr, dir_read ? 'R' : 'W', cmd, tx_buf.size(), rx_buf.size(),
+         FTS4_ADDR, dir_read ? 'R' : 'W', cmd, tx_buf.size(), rx_buf.size(),
          ev_stack.size());
 }
 
-// Pack up to 4 bytes from rx_buf at the current read pointer into a u32.
-uint32_t pull_rx_word() {
-  uint32_t v = 0;
-  for (size_t i = 0; i < 4 && rx_pos + i < rx_buf.size(); ++i) {
-    v |= ((uint32_t)rx_buf[rx_pos + i]) << (i * 8);
+void normal_transfer(EmuState *state, uint32_t config) {
+  if (slave_addr != FTS4_ADDR)
+    return;
+  unsigned size = ((config >> 1) & 7) + 1;
+  if (config & CNFG_CMD1_READ) {
+    execute(state, size);
+    cmd_data[0] = cmd_data[1] = 0;
+    for (unsigned i = 0; i < size; ++i)
+      cmd_data[i / 4] |= uint32_t(rx_buf[i]) << (8 * (i % 4));
+  } else {
+    tx_buf.resize(size);
+    for (unsigned i = 0; i < size; ++i)
+      tx_buf[i] = uint8_t(cmd_data[i / 4] >> (8 * (i % 4)));
+    execute(state, 0);
   }
-  rx_pos += 4;
-  return v;
 }
 
 } // namespace
 
 void i2c3_reset(EmuState *state) {
   slave_addr = 0;
-  dir_read = false;
   cmd_data[0] = cmd_data[1] = 0;
   last_cnfg = 0;
-  pkt_state = PKT_HDR_W1;
-  pkt_size = pkt_recv = 0;
-  pkt_is_combined = false;
+  packet.reset();
   tx_buf.clear();
   rx_buf.clear();
-  rx_pos = 0;
   ev_stack.clear();
   EmuState::TouchEvent ev;
   while (state->touch_take(&ev)) {
@@ -323,84 +307,27 @@ void i2c3_reset(EmuState *state) {
   state->tc_pressed = false;
 }
 
-uint32_t i2c3_read(EmuState *state, uint64_t addr) {
-  uint32_t offset = (uint32_t)(addr - I2C3_BASE);
+uint32_t i2c3_read(EmuState *, uint64_t addr) {
+  uint32_t offset = uint32_t(addr - I2C3_BASE);
   switch (offset) {
-  case I2C_CNFG:
-    // The driver does CNFG = (CNFG & ~NORMAL_MODE_GO) | NORMAL_MODE_GO to kick
-    // off a transfer; if we returned 0, the size field would be lost. Echo the
-    // last written CNFG value back so the read-modify-write preserves config.
-    return last_cnfg;
-  case I2C_CMD_DATA1:
-    return pull_rx_word();
-  case I2C_CMD_DATA2:
-    return pull_rx_word();
-  case I2C_STATUS:
-    return 0; // not busy, no NACK
-  case I2C_RX_FIFO:
-    return pull_rx_word();
-  case I2C_PACKET_TRANSFER_STATUS: {
-    // Bits 4..15 = bytes transferred. Driver compares == (size - 1).
-    uint32_t bytes = pkt_size;
-    return (bytes ? (bytes - 1) << 4 : 0);
+  case I2C_CNFG:      return last_cnfg;
+  case I2C_CMD_DATA1: return cmd_data[0];
+  case I2C_CMD_DATA2: return cmd_data[1];
+  case I2C_STATUS:    return slave_addr == FTS4_ADDR ? 0 : 1; // NOACK
+  default:            return packet.read(offset);
   }
-  case I2C_FIFO_STATUS: {
-    size_t left = (rx_pos < rx_buf.size()) ? (rx_buf.size() - rx_pos) : 0;
-    uint32_t words = (uint32_t)((left + 3) / 4);
-    if (words > 8) words = 8;
-    return words; // RX_FIFO_FULL_CNT in low 4 bits
-  }
-  case I2C_INT_STATUS:
-    return INT_STATUS_BUS_CLEAR_DONE;
-  case I2C_CONFIG_LOAD:
-    return 0; // load complete
-  default:
-    return 0;
-  }
-  (void)state;
 }
 
 void i2c3_write(EmuState *state, uint64_t addr, uint32_t val) {
-  uint32_t offset = (uint32_t)(addr - I2C3_BASE);
+  uint32_t offset = uint32_t(addr - I2C3_BASE);
   switch (offset) {
-  case I2C_CNFG: {
-    last_cnfg = val;
-    bool packet_go = val & CNFG_PACKET_MODE_GO;
-    bool normal_go = val & CNFG_NORMAL_MODE_GO;
-    bool is_read   = val & CNFG_CMD1_READ;
-    uint32_t total = ((val >> 1) & 0x7) + 1; // (size-1)+1 in bits [3:1]
-
-    if (normal_go) {
-      if (!is_read) {
-        // Capture TX bytes from CMD_DATA1/CMD_DATA2.
-        tx_buf.clear();
-        for (uint32_t i = 0; i < total; ++i) {
-          uint32_t word = (i < 4) ? cmd_data[0] : cmd_data[1];
-          uint8_t  b    = (word >> ((i % 4) * 8)) & 0xFF;
-          tx_buf.push_back(b);
-        }
-        dir_read = false;
-        execute(state, 0);
-      } else {
-        // Read direction — rx_buf was prepared by the preceding write+execute.
-        // Driver will read CMD_DATA1 (and DATA2 if total > 4) next.
-        dir_read = true;
-        // If no rx prepared (e.g. raw read with no preceding write), produce zeros.
-        if (rx_buf.empty()) rx_buf.assign(total, 0);
-        rx_pos = 0;
-      }
-    }
-    if (packet_go) {
-      // Reset packet header parser; subsequent TX_FIFO writes start a fresh packet.
-      pkt_state = PKT_HDR_W1;
-      pkt_size  = 0;
-      pkt_recv  = 0;
-    }
+  case I2C_CNFG:
+    last_cnfg = val & ~CNFG_NORMAL_MODE_GO;
+    if (val & CNFG_NORMAL_MODE_GO)
+      normal_transfer(state, val);
     break;
-  }
   case I2C_CMD_ADDR0:
     slave_addr = (val >> 1) & 0x7F;
-    dir_read   = (val & 1);
     break;
   case I2C_CMD_DATA1:
     cmd_data[0] = val;
@@ -408,65 +335,22 @@ void i2c3_write(EmuState *state, uint64_t addr, uint32_t val) {
   case I2C_CMD_DATA2:
     cmd_data[1] = val;
     break;
-  case I2C_TX_FIFO: {
-    switch (pkt_state) {
-    case PKT_HDR_W1:
-      pkt_state = PKT_HDR_W2;
+  case I2C_TX_FIFO:
+    if (!packet.push(val))
       break;
-    case PKT_HDR_W2:
-      pkt_size  = val + 1;
-      pkt_state = PKT_HDR_W3;
-      break;
-    case PKT_HDR_W3: {
-      bool is_read      = val & I2C_HEADER_READ;
-      bool is_rep_start = val & I2C_HEADER_REP_START;
-      // Re-extract slave addr from header (bits 1..7 = addr<<1, bit 0 = R/W flag)
-      uint8_t hdr_slave = (val >> 1) & 0x7F;
-      slave_addr        = hdr_slave;
-      dir_read          = is_read;
-
-      if (is_read) {
-        // Combined read phase: produce RX from previously buffered TX.
-        execute(state, pkt_size);
-        pkt_state = PKT_HDR_W1;
+    if (packet.slave == FTS4_ADDR) {
+      if (packet.reading) {
+        execute(state, packet.size);
+        std::memcpy(packet.rx, rx_buf.data(), packet.size);
       } else {
-        // Write phase. Defer execute if a read header is expected to follow.
-        tx_buf.clear();
-        pkt_recv         = 0;
-        pkt_is_combined  = is_rep_start;
-        pkt_state        = PKT_PAYLOAD;
+        tx_buf.assign(packet.tx, packet.tx + packet.size);
+        execute(state, 0);
       }
-      break;
     }
-    case PKT_PAYLOAD:
-      for (int b = 0; b < 4 && pkt_recv < pkt_size; ++b) {
-        tx_buf.push_back((val >> (b * 8)) & 0xFF);
-        pkt_recv++;
-      }
-      if (pkt_recv >= pkt_size) {
-        if (!pkt_is_combined) {
-          // Pure write (CONT_XFER) — execute now with no expected RX.
-          execute(state, 0);
-        }
-        // Combined writes defer execution to the upcoming READ header.
-        pkt_state = PKT_HDR_W1;
-      }
-      break;
-    }
-    break;
-  }
-  case I2C_FIFO_CONTROL:
-    if (val & 0x1) { // RX_FIFO_FLUSH
-      rx_pos = rx_buf.size();
-    }
-    break;
-  case I2C_INT_STATUS:
-    // Write-1-clear from driver — no internal state to clear.
-    break;
-  case I2C_CONFIG_LOAD:
-    // Auto-clears in real HW; we already report 0 on read.
+    packet.finish(packet.slave == FTS4_ADDR);
     break;
   default:
+    packet.write(offset, val);
     break;
   }
 }

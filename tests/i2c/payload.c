@@ -1,18 +1,21 @@
-/* BPMP packet transfers on empty buses and two populated controllers. */
+/* BPMP normal and packet transfers on empty and populated controllers. */
 typedef unsigned int u32;
 #define W(a) (*(volatile u32 *)(a))
 #define I2C1 0x7000C000u
+#define I2C3 0x7000C500u
 #define I2C4 0x7000C700u
 #define I2C5 0x7000D000u
 #define I2C6 0x7000D100u
 #define UART W(0x70006040u)
+#define PENDING3 (W(0x5004120Cu) & (1u << 28)) /* GIC SPI 92, ID 124 */
 #define PENDING4 (W(0x50041210u) & (1u << 24)) /* GIC SPI 120, ID 152 */
 #define PENDING6 (W(0x50041208u) & (1u << 31)) /* GIC SPI 63, ID 95 */
 
 enum {
     CNFG = 0, ADDR = 4, DATA = 0x0C, STATUS = 0x1C, TX = 0x50, RX = 0x54,
-    FIFO_CTL = 0x5C, FIFO_STS = 0x60, MASK = 0x64, INT = 0x68, LOAD = 0x8C,
-    SEND = 1 << 9, PACKET = 1 << 10, RX_REQ = 1, NACK = 1 << 3, DONE = 1 << 7,
+    XFER = 0x58, FIFO_CTL = 0x5C, FIFO_STS = 0x60, MASK = 0x64, INT = 0x68,
+    SOURCE = 0x70, LOAD = 0x8C, SEND = 1 << 9, PACKET = 1 << 10,
+    RX_REQ = 1, TX_REQ = 2, NACK = 1 << 3, ALL_DONE = 1 << 6, DONE = 1 << 7,
     DEVICE = 0x52 << 1, RESTART = 1 << 16, IE = 1 << 17, READ = 1 << 19
 };
 
@@ -83,6 +86,71 @@ static void read_reg(u32 base, u32 id, u32 spi, u32 dev, u32 reg, u32 expected) 
     W(base + CNFG) = 0;
 }
 
+static void touch_header(u32 id, u32 count, u32 flags) {
+    W(I2C3 + TX) = (id << 16) | (2 << 12) | 0x10;
+    W(I2C3 + TX) = count - 1;
+    W(I2C3 + TX) = flags | (0x49 << 1);
+}
+
+static void touchscreen(void) {
+    setup(I2C3, 0);
+    /* BDK-style normal write to reset the STMFTS, then a normal event read. */
+    W(I2C3 + ADDR) = 0x49 << 1;
+    W(I2C3 + DATA) = 0x802800B6;
+    W(I2C3 + CNFG) = 0x2806 | SEND;
+    CHECK(!W(I2C3 + STATUS) && W(I2C3 + CNFG) == 0x2806);
+    W(I2C3 + DATA) = 0x85;
+    W(I2C3 + CNFG) = 0x2800 | SEND;
+    W(I2C3 + ADDR) = (0x49 << 1) | 1;
+    W(I2C3 + CNFG) = 0x284E | SEND;
+    CHECK(W(I2C3 + DATA) == 0x10 && W(I2C3 + DATA + 4) == 0);
+
+    /* Interleave a second controller's NACK with a register selection. */
+    W(I2C3 + CNFG) = 0x2800 | PACKET;
+    W(I2C3 + MASK) = TX_REQ | DONE;
+    touch_header(5, 3, RESTART);
+    CHECK(PENDING3 && W(I2C3 + SOURCE) == TX_REQ);
+    W(I2C4 + TX) = 0x10;
+    W(I2C4 + TX) = 0;
+    W(I2C4 + TX) = IE | DEVICE;
+    W(I2C3 + TX) = 0x0400B6;
+    CHECK(!PENDING3 && W(I2C3 + XFER) == 0x01050020);
+    W(I2C4 + TX) = 0xEF;
+    CHECK(PENDING4 && !W(I2C3 + INT));
+    touch_header(6, 7, READ | IE);
+    CHECK(PENDING3 && PENDING4 && W(I2C3 + XFER) == 0x01060060);
+    CHECK(W(I2C3 + INT) == (DONE | ALL_DONE | RX_REQ));
+    W(I2C3 + INT) = DONE;
+    CHECK(!PENDING3 && PENDING4);
+    W(I2C4 + INT) = NACK;
+    W(I2C3 + MASK) = RX_REQ;
+    W(I2C3 + INT) = ~0u;
+    CHECK(PENDING3 && !PENDING4 && W(I2C3 + FIFO_STS) == 0x82);
+    CHECK(W(I2C3 + RX) == 0x00703600 && PENDING3); /* chip ID 0x3670 */
+    CHECK(W(I2C3 + RX) == 1 && !PENDING3);          /* firmware 0x0001 */
+
+    /* A packet write queues exactly one READY event. A long read refills
+     * the eight-word FIFO and completes when the last bytes fit in it. */
+    W(I2C3 + MASK) = DONE;
+    touch_header(7, 1, IE);
+    W(I2C3 + TX) = 0xA0;
+    CHECK(PENDING3);
+    W(I2C3 + INT) = ~0u;
+    touch_header(0, 1, RESTART);
+    W(I2C3 + TX) = 0x86;
+    touch_header(8, 40, IE | READ);
+    CHECK(!PENDING3 && W(I2C3 + FIFO_STS) == 0x88);
+    CHECK(W(I2C3 + RX) == 0x10 && !PENDING3);
+    CHECK(!W(I2C3 + RX) && PENDING3);
+    CHECK(W(I2C3 + XFER) == 0x01080270);
+    for (u32 i = 0; i < 8; ++i)
+        CHECK(!W(I2C3 + RX));
+    W(I2C3 + INT) = ~0u;
+    CHECK(!W(I2C3 + INT) && !PENDING3);
+    W(I2C3 + MASK) = 0;
+    line("i2c STMFTS normal and packet OK");
+}
+
 __attribute__((section(".text.start"), noreturn))
 void _start(void) {
     setup(I2C4, 0xAC);
@@ -127,6 +195,7 @@ void _start(void) {
     CHECK(!(W(I2C6 + INT) & NACK) && !PENDING6);
     line("i2c masking and W1C OK");
 
+    touchscreen();
     read_reg(I2C1, 0, 38, 0x4C, 0, 35);     /* TMP451 PCB temperature */
     read_reg(I2C5, 4, 53, 0x3C, 0x5B, 0x5B); /* MAX77620 CID3 */
     finish("i2c TMP451 and MAX77620 OK");
