@@ -75,6 +75,7 @@ jobs:
             tests/ccplex/out*.log
             tests/kernelcpu/out*.log
             tests/mmufault/out_*.log
+            tests/el0/out_*.log
             tests/display/out_p2.log
             tests/display/out_smmu.log
             tests/joycon/out.log

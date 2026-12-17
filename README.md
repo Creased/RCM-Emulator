@@ -362,7 +362,14 @@ EMC clock, which Linux uses to budget display bandwidth. Without an
 initramfs, the local test kernel's no-root patch parks PID 1 after init.
 An unmodified kernel needs a root filesystem or an initramfs.
 
-### CPU0 data aborts
+### AArch64 exception delivery
+
+On Unicorn 2.1.3, `SVC` from EL0 enters the lower-EL synchronous vector at
+`VBAR_EL1 + 0x400` and resumes after the system call. An IRQ from EL0
+enters at `+0x480`. The emulator saves the user stack and selects SP_EL1.
+The guest handler returns to user mode with `ERET`. The [EL0 guest](tests/el0/cpu0.S)
+checks both paths and recovers from unmapped data and instruction accesses.
+Unicorn 2.0 lacks the translation flag update needed for EL0 exception entry.
 
 On Unicorn 2.1, a verified translation or write-permission fault enters the
 EL1h synchronous vector. The guest can repair the mapping and retry at ELR,
@@ -396,6 +403,7 @@ make UNICORN_DIR="$d/prefix" test-mmufault
 ```bash
 make test                                   # All suites below (arm-none-eabi-gcc, AArch64 GCC, Python 3)
 make test-mmufault                          # CPU0 aborts with the MMU enabled (Unicorn 2.1+)
+make test-el0                               # AArch64 SVC, stack switching, IRQs and faults (Unicorn 2.1+)
 make test-gpu                               # GMMU, GPFIFO copies and syncpoints on both SoCs
 make test-writes                            # Compare nine snapshots with write tracking off and on
 make test-lp0                               # Power wake, retention, masked and invalid resume cases

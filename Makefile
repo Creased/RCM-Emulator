@@ -75,7 +75,7 @@ WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -l
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
 .PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0
-.PHONY: test-smp test-adsp test-i2c test-tmr
+.PHONY: test-smp test-adsp test-i2c test-tmr test-el0
 
 all: $(OUTPUT)
 
@@ -123,12 +123,21 @@ $(MMU_PAYLOADS): tests/mmufault/build.sh tests/mmufault/payload.c tests/mmufault
 	sh tests/mmufault/build.sh $(if $(findstring physical,$@),physical)
 
 # Query the headers used by this build, including a custom UNICORN_DIR.
+OLD_UNICORN = $(shell printf '%s\n' '#include <unicorn/unicorn.h>' \
+	'#if UC_API_MAJOR == 2 && UC_API_MINOR == 0' 'old_unicorn' '#endif' | \
+	$(CXX) $(filter -I%,$(CXXFLAGS)) -E -P -x c++ - | grep '^old_unicorn$$')
+
 test-mmufault: $(OUTPUT) $(MMU_PAYLOADS)
-	@if printf '%s\n' '#include <unicorn/unicorn.h>' \
-	    '#if UC_API_MAJOR == 2 && UC_API_MINOR == 0' 'old_unicorn' '#endif' | \
-	    $(CXX) $(filter -I%,$(CXXFLAGS)) -E -P -x c++ - | grep -q '^old_unicorn$$'; then \
-	    echo "mmufault: skipped (needs Unicorn 2.1 or later)"; \
+	@if test -n "$(OLD_UNICORN)"; then echo "mmufault: skipped (needs Unicorn 2.1 or later)"; \
 	else sh tests/mmufault/run.sh ./$(OUTPUT) tests/mmufault; fi
+
+EL0_PAYLOADS = tests/el0/payload.bin tests/el0/mmu.bin
+$(EL0_PAYLOADS): tests/el0/build.sh tests/el0/payload.c tests/el0/cpu0.S tests/ccplex/link.ld
+	sh tests/el0/build.sh $(if $(findstring mmu,$@),mmu)
+
+test-el0: $(OUTPUT) $(EL0_PAYLOADS)
+	@if test -n "$(OLD_UNICORN)"; then echo "el0: skipped (needs Unicorn 2.1 or later)"; \
+	else sh tests/el0/run.sh ./$(OUTPUT) tests/el0 && sh tests/el0/run.sh ./$(OUTPUT) tests/el0 mmu; fi
 
 BPMP_PAYLOADS = tests/bpmp/irq.bin tests/bpmp/watchdog.bin tests/bpmp/watchdog_halted.bin
 tests/bpmp/events: tests/bpmp/events.cpp t210/bpmp_events.o t210/watchdog.o
@@ -275,7 +284,7 @@ test-i2c: $(OUTPUT) tests/i2c/payload.bin
 test-tmr: $(OUTPUT) tests/tmr/payload.bin
 	sh tests/tmr/run.sh ./$(OUTPUT) tests/tmr/payload.bin
 
-test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0 test-smp test-adsp test-i2c test-tmr tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
+test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0 test-smp test-adsp test-i2c test-tmr test-el0 tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
@@ -288,6 +297,7 @@ clean:
 	      tests/ccplex/payload.elf tests/ccplex/payload.bin tests/ccplex/out.log tests/ccplex/out_fault_*.log \
 	      $(KERNEL_PAYLOADS) tests/kernelcpu/out.log tests/kernelcpu/out_portable.log \
 	      $(MMU_PAYLOADS) tests/mmufault/out_*.log \
+	      $(EL0_PAYLOADS) tests/el0/out_*.log \
 	      tests/gpu/memory tests/gpu/memory.d tests/gpu/payload.elf tests/gpu/payload.bin tests/gpu/out_*.log \
 	      tests/writes/pages tests/writes/pages.d tests/writes/payload.elf tests/writes/payload.bin tests/writes/out_*.log \
 	      tests/lp0/state tests/lp0/state.d tests/lp0/payload.elf tests/lp0/payload.bin tests/lp0/out_*.log \

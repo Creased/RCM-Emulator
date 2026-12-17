@@ -289,7 +289,7 @@ const uint8_t *host_ptr(uint64_t a, uint32_t len);
 // A failed walk alone says nothing about the cause. Only set DFSC when a
 // descriptor proves a translation or write-permission fault.
 struct AbortCheck {
-  bool write;
+  bool write, user, fetch;
   uint32_t dfsc = 0;
 };
 
@@ -318,7 +318,7 @@ bool walk_va(uc_engine *uc, uint64_t va, uint64_t *pa, AbortCheck *check = nullp
   unsigned root_bits = va_bits - 12 - 9 * (levels - 1);
   uint64_t index_mask = (1ULL << root_bits) - 1;
   uint64_t table = ttbr & 0x0000FFFFFFFFFFFFULL & ~((index_mask << 3) | 7);
-  bool read_only = false;
+  bool read_only = false, privileged = false, uxn = false, pxn = false;
   for (int lvl = 4 - levels; lvl <= 3; lvl++) {
     unsigned shift = 12 + 9 * (3 - lvl);
     uint64_t idx = (va >> shift) & index_mask;
@@ -343,7 +343,11 @@ bool walk_va(uc_engine *uc, uint64_t va, uint64_t *pa, AbortCheck *check = nullp
         if (ips > 4 || ((d & 0x0000FFFFFFFFF000ULL) >> pa_bits[ips]) ||
             !(d & (1u << 10)) || (d & mask & ~0xFFFULL))
           return false;
-        if (check->write && (read_only || (d & (1u << 7)))) {
+        bool no_user = privileged || !(d & (1u << 6));
+        bool no_exec = check->user ? uxn || (d & (1ULL << 54))
+                                   : pxn || (d & (1ULL << 53));
+        if ((check->user && no_user) || (check->fetch && no_exec) ||
+            (check->write && (read_only || (d & (1u << 7))))) {
           check->dfsc = 12 + lvl;
           return false;
         }
@@ -352,6 +356,9 @@ bool walk_va(uc_engine *uc, uint64_t va, uint64_t *pa, AbortCheck *check = nullp
       return true;
     }
     read_only |= (d & (1ULL << 62)) != 0;  // APTable[1]
+    privileged |= (d & (1ULL << 61)) != 0;
+    uxn |= (d & (1ULL << 60)) != 0;
+    pxn |= (d & (1ULL << 59)) != 0;
     table = d & 0x0000FFFFFFFFF000ULL;
   }
   return false;
@@ -387,10 +394,8 @@ bool read_insn(uc_engine *uc, uint64_t va, uint32_t *insn) {
 // ---- Exception entry ---------------------------------------------------------
 //
 // Unicorn never delivers guest exceptions (see the reset-entry note), so the
-// model takes them itself: SPSR/ELR/ESR, PSTATE, then the vector. Only to
-// EL1 from EL1 on SP_EL1, which is every exception a kernel without
-// userspace or hypervisor takes - and it is the case where the translator's
-// cached EL stays right, because the EL does not change.
+// model takes them itself. AArch64 EL0t and EL1t use SP_EL0. Save that
+// live SP and switch to the kernel stack before entering an EL1h vector.
 enum ExcKind { EXC_SYNC = 0, EXC_IRQ = 1, EXC_FIQ = 2, EXC_SERROR = 3 };
 
 bool take_exception(uc_engine *uc, uint64_t ret_pc, ExcKind kind,
@@ -398,25 +403,42 @@ bool take_exception(uc_engine *uc, uint64_t ret_pc, ExcKind kind,
   uint64_t ps = 0, vbar = 0;
   uc_reg_read(uc, UC_ARM64_REG_PSTATE, &ps);
   unsigned el = (ps >> 2) & 3;
-  if (el != 1 || !(ps & 1)) {
+#ifndef CCPLEX_CPU_MMU
+  if (!el) {
+    printf("[ccplex] CPU%u EL0 exception entry needs Unicorn 2.1 or later\n", current_cpu);
+    return false;
+  }
+#endif
+  if ((ps & 0x10) || el > 1 || (el == 0 && (ps & 1))) {
     printf("[ccplex] CPU%u exception (kind %d, ESR 0x%08X) at PC=0x%llX from "
-           "EL%u%c: only EL1h->EL1 entry is modelled, CPU%u halted\n",
+           "EL%u%c: unsupported origin, CPU%u halted\n",
            current_cpu, kind, esr, (unsigned long long)ret_pc, el,
            (ps & 1) ? 'h' : 't', current_cpu);
     fflush(stdout);
     return false;
   }
   uc_reg_read(uc, UC_ARM64_REG_VBAR_EL1, &vbar);
-  cp_write(uc, 3, 0, 4, 0, 0, ps);            // SPSR_EL1
+  if (!(ps & 1)) {
+    uint64_t sp = 0, kernel_sp = 0;
+    uc_reg_read(uc, UC_ARM64_REG_SP, &sp);
+    uc_reg_read(uc, UC_ARM64_REG_SP_EL1, &kernel_sp);
+    uc_reg_write(uc, UC_ARM64_REG_SP_EL0, &sp);
+    uc_reg_write(uc, UC_ARM64_REG_SP, &kernel_sp);
+  }
   uc_reg_write(uc, UC_ARM64_REG_ELR_EL1, &ret_pc);
   if (kind == EXC_SYNC) {
     uint64_t e = esr;
     uc_reg_write(uc, UC_ARM64_REG_ESR_EL1, &e);
-    uc_reg_write(uc, UC_ARM64_REG_FAR_EL1, &far);
+    if ((esr >> 28) == 8 || (esr >> 28) == 9)
+      uc_reg_write(uc, UC_ARM64_REG_FAR_EL1, &far);
   }
   uint64_t nps = (ps & 0xF0000000ULL) | 0x3C0 | 0x5;   // EL1h, DAIF masked
   uc_reg_write(uc, UC_ARM64_REG_PSTATE, &nps);
-  uint64_t vec = vbar + 0x200 + 0x80 * (uint64_t)kind;
+  // On Unicorn 2.1.3 a CP_REG write rebuilds cached translation flags.
+  // It must follow the PSTATE write for the vector to execute at EL1.
+  cp_write(uc, 3, 0, 4, 0, 0, ps);            // SPSR_EL1
+  uint64_t group = el == 0 ? 0x400 : (ps & 1) ? 0x200 : 0;
+  uint64_t vec = vbar + group + 0x80 * (uint64_t)kind;
   uc_reg_write(uc, UC_ARM64_REG_PC, &vec);
   return true;
 }
@@ -846,15 +868,17 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
   Core &m = cores[current_cpu];
   uint64_t ps = 0;
   uc_reg_read(uc, UC_ARM64_REG_PSTATE, &ps);
-  if ((ps & 31) != 5)
-    return false;                   // A64 EL1h
+  bool user = (ps & 31) == 0;
+  if (!user && (ps & 31) != 4 && (ps & 31) != 5)
+    return false;
+  uint32_t ec = user ? 0x24 : 0x25;
   m.xlat_gen++;
 #ifdef UC_ARM64_HAS_PENDING_DATA_ABORT
   // Prefer the engine's pending exception, including its full syndrome.
   uint64_t far = 0;
   uint32_t esr = 0;
   if (uc_arm64_pending_data_abort(uc, &far, &esr) != UC_ERR_OK ||
-      (esr >> 26) != 0x25)
+      (esr >> 26) != ec)
     return false;
 #else
   // Stock 2.1 lacks that query. Require a single aligned integer access
@@ -890,11 +914,11 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
   uint64_t far = base + offset;
   if (far & ((1u << scale) - 1))
     return false;
-  AbortCheck check{write};
+  AbortCheck check{write, user, false};
   uint64_t pa;
   if (walk_va(uc, far, &pa, &check) || !check.dfsc)
     return false;                   // valid mapping or insufficient evidence
-  uint32_t esr = (0x25u << 26) | (1u << 25) | (write << 6) | check.dfsc;
+  uint32_t esr = (ec << 26) | (1u << 25) | (write << 6) | check.dfsc;
 #endif
   if (!take_exception(uc, pc, EXC_SYNC, esr, far))
     return false;
@@ -904,6 +928,24 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
   m.ns += NS_PER_INSN;
   m.wfe_next = false;
   m.syncs_taken++;
+  return true;
+}
+
+bool instruction_abort(uc_engine *uc, uint64_t pc) {
+  Core &m = cores[current_cpu];
+  uint64_t ps = 0, pa;
+  uc_reg_read(uc, UC_ARM64_REG_PSTATE, &ps);
+  bool user = (ps & 31) == 0;
+  AbortCheck check{false, user, true};
+  if ((pc & 3) || walk_va(uc, pc, &pa, &check) || !check.dfsc)
+    return false;
+  uint32_t esr = ((user ? 0x20u : 0x21u) << 26) | (1u << 25) | check.dfsc;
+  if (!take_exception(uc, pc, EXC_SYNC, esr, pc))
+    return false;
+  ++m.xlat_gen;
+  ++m.syncs_taken;
+  m.ns += NS_PER_INSN;
+  m.wfe_next = false;
   return true;
 }
 #endif
@@ -919,7 +961,17 @@ void hook_intr(uc_engine *uc, uint32_t intno, void *) {
 #ifdef CCPLEX_CPU_MMU
   if (intno == 4 && data_abort(uc, pc))
     return;
+  if (intno == 3 && instruction_abort(uc, pc))
+    return;
 #endif
+  if (intno == 2 && read_insn(uc, pc - 4, &insn) &&
+      (insn & 0xFFE0001F) == 0xD4000001) {
+    uint32_t esr = (0x15u << 26) | (1u << 25) | ((insn >> 5) & 0xFFFF);
+    if (take_exception(uc, pc, EXC_SYNC, esr, 0)) {
+      ++m.syncs_taken;
+      return;
+    }
+  }
   if (intno == 13 || intno == 12) {             // EXCP_SMC (QEMU 5: 13)
     if (read_insn(uc, pc - 4, &insn) && (insn & 0xFFE0001F) == 0xD4000003) {
       psci_call(uc);
