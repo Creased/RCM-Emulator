@@ -74,6 +74,7 @@ jobs:
           path: |
             tests/ccplex/out*.log
             tests/kernelcpu/out*.log
+            tests/mmufault/out_*.log
             tests/display/out_p2.log
             tests/joycon/out.log
             tests/storage/out.log

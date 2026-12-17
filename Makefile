@@ -74,7 +74,7 @@ WIN_CXXFLAGS = -Wall -g -O2 -std=c++17 -MMD -MP -I. -I$(IMGUI_DIR)              
 WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -limm32 -lole32 -loleaut32 -lversion -lsetupapi -lcfgmgr32            -lcomdlg32 -lgdi32 -lrpcrt4 -lws2_32 -luuid -lshell32 -ladvapi32 -luser32
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
-.PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi
+.PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi test-mmufault
 
 all: $(OUTPUT)
 
@@ -116,6 +116,18 @@ tests/ccplex/payload.bin: tests/ccplex/payload.c tests/ccplex/link.ld
 KERNEL_PAYLOADS = tests/kernelcpu/payload.bin tests/kernelcpu/payload_portable.bin
 $(KERNEL_PAYLOADS): tests/kernelcpu/build.sh tests/kernelcpu/payload.c tests/kernelcpu/cpu0.S tests/kernelcpu/link.ld
 	sh tests/kernelcpu/build.sh $(if $(findstring _portable,$@),portable)
+
+MMU_PAYLOADS = tests/mmufault/payload.bin tests/mmufault/physical.bin
+$(MMU_PAYLOADS): tests/mmufault/build.sh tests/mmufault/payload.c tests/mmufault/cpu0.S tests/kernelcpu/link.ld
+	sh tests/mmufault/build.sh $(if $(findstring physical,$@),physical)
+
+# Query the headers used by this build, including a custom UNICORN_DIR.
+test-mmufault: $(OUTPUT) $(MMU_PAYLOADS)
+	@if printf '%s\n' '#include <unicorn/unicorn.h>' \
+	    '#if UC_API_MAJOR == 2 && UC_API_MINOR == 0' 'old_unicorn' '#endif' | \
+	    $(CXX) $(filter -I%,$(CXXFLAGS)) -E -P -x c++ - | grep -q '^old_unicorn$$'; then \
+	    echo "mmufault: skipped (needs Unicorn 2.1 or later)"; \
+	else sh tests/mmufault/run.sh ./$(OUTPUT) tests/mmufault; fi
 
 BPMP_PAYLOADS = tests/bpmp/irq.bin tests/bpmp/watchdog.bin tests/bpmp/watchdog_halted.bin
 tests/bpmp/events: tests/bpmp/events.cpp t210/bpmp_events.o t210/watchdog.o
@@ -212,7 +224,7 @@ test-wifi: $(OUTPUT) $(WIFI_HOST) tests/wifi/payload.bin
 	./tests/wifi/transport
 	sh tests/wifi/run.sh ./$(OUTPUT) tests/wifi/payload.bin
 
-test: test-display test-storage test-bpmp test-dma test-wifi tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
+test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
@@ -224,6 +236,7 @@ clean:
 	rm -f $(OUTPUT) $(OBJS) $(OBJS:.o=.d) \
 	      tests/ccplex/payload.elf tests/ccplex/payload.bin tests/ccplex/out.log tests/ccplex/out_fault_*.log \
 	      $(KERNEL_PAYLOADS) tests/kernelcpu/out.log tests/kernelcpu/out_portable.log \
+	      $(MMU_PAYLOADS) tests/mmufault/out_*.log \
 	      tests/joycon/payload.elf tests/joycon/payload.bin tests/joycon/out.log \
 	      tests/joycon/transport tests/joycon/transport.d \
 	      tests/storage/payload.elf tests/storage/payload.bin tests/storage/out.log \

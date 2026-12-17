@@ -298,13 +298,44 @@ access. The clock controller's registers read their TRM reset values until
 written ([t210/car_reset.h](t210/car_reset.h)), since the kernel's clock
 driver walks hundreds of them. `RCM_EMU_CPU0_PROFILE=1` prints where CPU0 is
 once a second of real time, to tell a hung kernel from a slow one. The
-console comes out on UART-B; the saved runs reach the kernel's core
-initialisation.
+console comes out on UART-B. The local L4T 4.9.140 test kernel handles its
+null-pointer futex probe and reaches USB initialization. The next observed
+failure is an I²C FIFO flush timeout followed by an idle-loop soft lockup.
+
+### CPU0 data aborts
+
+On Unicorn 2.1, a verified translation or write-permission fault enters the
+EL1h synchronous vector. The guest can repair the mapping and retry at ELR,
+or supply a fixup address. The stock engine exposes the PC before exception
+entry but leaves FAR and ESR unchanged. RCM decodes aligned integer loads
+and stores with immediate offsets, LDXR and LDAXR, and checks the guest's
+4 KiB stage-1 tables. An ambiguous fault stops the CPU. A valid translation
+to an unbacked physical address remains a separate bus error.
+
+The optional [Unicorn 2.1.3 patch](linux/unicorn-2.1.3.patch) exposes the
+pending fault address and syndrome directly to the interrupt hook. This also
+covers instructions outside the stock decoder. To try it from the RCM root
+with a local Unicorn source checkout in `$UNICORN_SRC`, use a separate build
+and install prefix. Rebuild RCM when switching libraries.
+
+```bash
+d=$(mktemp -d)
+mkdir "$d/src"
+git -C "$UNICORN_SRC" archive 803fe5a47770360d1942de72600d3b295b521e31 | tar -xf - -C "$d/src"
+git -C "$d/src" apply "$PWD/linux/unicorn-2.1.3.patch"
+cmake -S "$d/src" -B "$d/build" -DCMAKE_BUILD_TYPE=Release \
+    -DUNICORN_ARCH='arm;aarch64' -DBUILD_SHARED_LIBS=OFF -DUNICORN_BUILD_TESTS=OFF \
+    -DUNICORN_INSTALL=ON -DCMAKE_INSTALL_PREFIX="$d/prefix"
+cmake --build "$d/build" --parallel && cmake --install "$d/build"
+make clean
+make UNICORN_DIR="$d/prefix" test-mmufault
+```
 
 ## Tests
 
 ```bash
 make test                                   # All suites below (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test-mmufault                          # CPU0 aborts with the MMU enabled (Unicorn 2.1+)
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
@@ -324,6 +355,8 @@ additional input files. Logs stay under `tests/`.
   service and expiry while running or asleep.
 - **CPU0** checks power and clock gating, reset, WFE, fault injection, EL1
   exceptions and timer interrupts. The stock kernel guest also tests PSCI.
+  On Unicorn 2.1+, the MMU tests verify two exact retries, a null-address
+  exclusive load with a fixup, and a stop on an unbacked physical read.
   The portable variant assigns PPI 27 to Group 1 and sets the priority mask
   at EL3 so it can test the timer without EL3 firmware.
 - **SE and USB** check crypto vectors, USB mass storage (including SD overlay
@@ -593,7 +626,7 @@ flowchart LR
     root --> t210["t210/<br/>(SoC peripheral models)"]
     root --> display["display/"]
     root --> linux["linux/<br/>kernel boot: boot.c, shim.S, run.sh"]
-    root --> tests["tests/<br/>bpmp/, ccplex/, kernelcpu/, se/, usb/, dma/, storage/, display/, joycon/, wifi/, hwtest/"]
+    root --> tests["tests/<br/>bpmp/, ccplex/, kernelcpu/, mmufault/, se/, usb/, dma/, storage/, display/, joycon/, wifi/, hwtest/"]
 
     t210 --> mmio["mmio.{h,cpp}<br/>memory_map.h<br/>regcache.h, tegra_bl.h"]
     t210 --> dma["dma_bus.{h,cpp}<br/>Device DMA and Tegra SMMU"]

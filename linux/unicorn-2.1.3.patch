@@ -1,0 +1,47 @@
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -808,6 +808,15 @@
+ UNICORN_EXPORT
+ uc_err uc_reg_read(uc_engine *uc, int regid, void *value);
+
++#define UC_ARM64_HAS_PENDING_DATA_ABORT 1
++/*
++ Read a pending AArch64 DATA_ABORT inside UC_HOOK_INTR, before exception
++ entry. FAR_EL1 and ESR_EL1 still describe the previous guest exception.
++ Returns UC_ERR_ARG if no such abort is pending or either output is null.
++*/
++UNICORN_EXPORT
++uc_err uc_arm64_pending_data_abort(uc_engine *uc, uint64_t *far, uint32_t *esr);
++
+ /*
+  Write to register.
+
+diff --git a/qemu/target/arm/unicorn_aarch64.c b/qemu/target/arm/unicorn_aarch64.c
+--- a/qemu/target/arm/unicorn_aarch64.c
++++ b/qemu/target/arm/unicorn_aarch64.c
+@@ -13,6 +13,24 @@
+
+ ARMCPU *cpu_aarch64_init(struct uc_struct *uc);
+
++UNICORN_EXPORT
++uc_err uc_arm64_pending_data_abort(uc_engine *uc, uint64_t *far, uint32_t *esr)
++{
++    CPUARMState *env;
++
++    if (!uc || uc->arch != UC_ARCH_ARM64 || !uc->cpu || !far || !esr ||
++        uc->cpu->exception_index != EXCP_DATA_ABORT) {
++        return UC_ERR_ARG;
++    }
++    env = uc->cpu->env_ptr;
++    if (!env->aarch64) {
++        return UC_ERR_ARG;
++    }
++    *far = env->exception.vaddress;
++    *esr = env->exception.syndrome;
++    return UC_ERR_OK;
++}
++
+ static void arm64_set_pc(struct uc_struct *uc, uint64_t address)
+ {
+     ((CPUARMState *)uc->cpu->env_ptr)->pc = address;

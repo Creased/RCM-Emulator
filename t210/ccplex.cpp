@@ -11,6 +11,10 @@
 
 #include <unicorn/unicorn.h>
 
+#if UC_API_MAJOR > 2 || (UC_API_MAJOR == 2 && UC_API_MINOR >= 1)
+#define CCPLEX_CPU_MMU
+#endif
+
 #include "../emu_state.h"
 #include "memory_map.h"
 #include "mmio.h"
@@ -132,6 +136,7 @@ struct Model {
   uint64_t ns = 0;         // CPU0's clock, emulated nanoseconds
   uint64_t target_ns = 0;  // end of the slice being run
   uint64_t pending = 0;    // instructions in the block now executing
+  uint64_t block_pc = 0;   // a synchronous fault can interrupt it partway
   bool wfe_next = false;   // the block now executing ends in WFE/WFI
   bool in_run = false;
   bool kill_pending = false;
@@ -237,9 +242,8 @@ uint64_t next_timer_ns() {
 
 // ---- EL1&0 stage-1 translation ---------------------------------------------
 //
-// Only for the emulator's own peeks (is the last instruction of a block a
-// WFI?), so 4 KiB granules only, which is what Linux and the stubs use. A
-// small direct-mapped cache, emptied when the translation registers change.
+// The emulator's instruction peeks use a small direct-mapped cache. Fault
+// diagnosis always re-reads the tables. Both support 4 KiB granules.
 uint64_t cp_read(uc_engine *uc, uint32_t op0, uint32_t op1, uint32_t crn,
                  uint32_t crm, uint32_t op2) {
   uc_arm64_cp_reg r = {crn, crm, op0, op1, op2, 0};
@@ -255,7 +259,14 @@ void cp_write(uc_engine *uc, uint32_t op0, uint32_t op1, uint32_t crn,
 
 const uint8_t *host_ptr(uint64_t a, uint32_t len);
 
-bool walk_va(uc_engine *uc, uint64_t va, uint64_t *pa) {
+// A failed walk alone says nothing about the cause. Only set DFSC when a
+// descriptor proves a translation or write-permission fault.
+struct AbortCheck {
+  bool write;
+  uint32_t dfsc = 0;
+};
+
+bool walk_va(uc_engine *uc, uint64_t va, uint64_t *pa, AbortCheck *check = nullptr) {
   uint64_t sctlr = cp_read(uc, 3, 0, 1, 0, 0);
   if (!(sctlr & 1)) {
     *pa = va;
@@ -271,25 +282,49 @@ bool walk_va(uc_engine *uc, uint64_t va, uint64_t *pa) {
   unsigned va_bits = 64 - tsz;
   if (va_bits < 25 || va_bits > 48)
     return false;
+  if (check && (((hi ? ~va : va) >> va_bits) || (tcr & (1u << (hi ? 23 : 7))) ||
+                (sctlr & (1u << 25)) || (cp_read(uc, 3, 4, 1, 1, 0) & 1)))
+    return false;  // noncanonical/tagged, disabled TTBR, big endian or stage 2
   int levels = (int)(va_bits - 12 + 8) / 9;
-  uint64_t table = ttbr & 0x0000FFFFFFFFF000ULL;
+  // Only the root can be a partial table. Its size controls both the TTBR
+  // alignment and the number of bits selected from a high virtual address.
+  unsigned root_bits = va_bits - 12 - 9 * (levels - 1);
+  uint64_t index_mask = (1ULL << root_bits) - 1;
+  uint64_t table = ttbr & 0x0000FFFFFFFFFFFFULL & ~((index_mask << 3) | 7);
+  bool read_only = false;
   for (int lvl = 4 - levels; lvl <= 3; lvl++) {
     unsigned shift = 12 + 9 * (3 - lvl);
-    uint64_t idx = (va >> shift) & 0x1FF;
+    uint64_t idx = (va >> shift) & index_mask;
+    index_mask = 0x1FF;
     const uint8_t *p = host_ptr(table + idx * 8, 8);
     if (!p)
       return false;
     uint64_t d;
     memcpy(&d, p, 8);
-    if (!(d & 1))
+    if (!(d & 1) || (!(d & 2) && (lvl == 0 || lvl == 3))) {
+      if (check)
+        check->dfsc = 4 + lvl;
       return false;
+    }
     if (lvl == 3 || !(d & 2)) {
-      if (lvl == 3 && !(d & 2))
-        return false;
       uint64_t mask = (1ULL << shift) - 1;
+      if (check) {
+        // Avoid inferring a permission fault from an out-of-range PA, an
+        // access flag fault or a malformed block. The A57 supports 44 bits.
+        static constexpr unsigned pa_bits[] = {32, 36, 40, 42, 44};
+        unsigned ips = (tcr >> 32) & 7;
+        if (ips > 4 || ((d & 0x0000FFFFFFFFF000ULL) >> pa_bits[ips]) ||
+            !(d & (1u << 10)) || (d & mask & ~0xFFFULL))
+          return false;
+        if (check->write && (read_only || (d & (1u << 7)))) {
+          check->dfsc = 12 + lvl;
+          return false;
+        }
+      }
       *pa = (d & 0x0000FFFFFFFFF000ULL & ~mask) | (va & mask);
       return true;
     }
+    read_only |= (d & (1ULL << 62)) != 0;  // APTable[1]
     table = d & 0x0000FFFFFFFFF000ULL;
   }
   return false;
@@ -529,6 +564,7 @@ void hook_block(uc_engine *uc, uint64_t address, uint32_t size, void *) {
   }
   note_code_page(address);
   // Every A64 instruction is four bytes.
+  m.block_pc = address;
   m.pending = size >= 4 ? size / 4 : 1;
   uint32_t last;
   if (read_insn(uc, address + size - 4, &last))
@@ -685,6 +721,11 @@ bool hook_unmapped(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
   printf("[ccplex] CPU0 %s of unmapped 0x%llX at PC=0x%llX: nothing answers, "
          "CPU0 wedged\n", kind, (unsigned long long)address,
          (unsigned long long)pc);
+#ifdef CCPLEX_CPU_MMU
+  // UC_TLB_CPU has already translated the address. Walking that physical
+  // address as a VA could report a spurious guest translation failure.
+  printf("[ccplex]   No physical backing for this bus address\n");
+#else
   {
     uint64_t pa = 0;
     bool ok = walk_va(uc, address, &pa);
@@ -695,19 +736,91 @@ bool hook_unmapped(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
            (unsigned long long)cp_read(uc, 3, 0, 2, 0, 1), ok ? "->" : "failed",
            (unsigned long long)pa);
   }
+#endif
   fflush(stdout);
   return false;
 }
 
+#ifdef CCPLEX_CPU_MMU
+// UC_TLB_CPU reports EXCP_DATA_ABORT at the faulting PC, with architectural
+// ESR and FAR still holding their previous values. Leave all writeback and
+// address translation on retry to Unicorn.
+bool data_abort(uc_engine *uc, uint64_t pc) {
+  uint64_t ps = 0;
+  uc_reg_read(uc, UC_ARM64_REG_PSTATE, &ps);
+  if ((ps & 31) != 5)
+    return false;                   // A64 EL1h
+  m.xlat_gen++;
+#ifdef UC_ARM64_HAS_PENDING_DATA_ABORT
+  // Prefer the engine's pending exception, including its full syndrome.
+  uint64_t far = 0;
+  uint32_t esr = 0;
+  if (uc_arm64_pending_data_abort(uc, &far, &esr) != UC_ERR_OK ||
+      (esr >> 26) != 0x25)
+    return false;
+#else
+  // Stock 2.1 lacks that query. Require a single aligned integer access
+  // with an unambiguous address and a fault proven by the guest tables.
+  uint32_t insn;
+  if (!read_insn(uc, pc, &insn))
+    return false;
+  unsigned rn = (insn >> 5) & 31;
+  unsigned scale = insn >> 30;
+  bool write = !(insn & (1u << 22));
+  int offset = 0;
+  if ((insn & 0x3F800000u) == 0x39000000u) {        // STR/LDR unsigned offset
+    offset = ((insn >> 10) & 4095) << scale;
+  } else if ((insn & 0x3FA00000u) == 0x38000000u) { // unscaled, post/pre-index
+    unsigned mode = (insn >> 10) & 3;
+    if (mode == 2 || (mode && rn != 31 && rn == (insn & 31)))
+      return false;                 // unprivileged or ambiguous writeback
+    if (mode != 1) {
+      offset = (insn >> 12) & 511;
+      if (offset >= 256)
+        offset -= 512;
+    }
+  } else if ((insn & 0x3FFF7C00u) != 0x085F7C00u) { // LDXR/LDAXR, no offset
+    return false;
+  }
+  // X29, X30 and SP are outside Unicorn's contiguous X0..X28 range.
+  static constexpr int high_regs[] = {
+      UC_ARM64_REG_X29, UC_ARM64_REG_X30, UC_ARM64_REG_SP};
+  int reg = rn < 29 ? UC_ARM64_REG_X0 + (int)rn : high_regs[rn - 29];
+  uint64_t base = 0;
+  if (uc_reg_read(uc, reg, &base) != UC_ERR_OK || (rn == 31 && (base & 15)))
+    return false;
+  uint64_t far = base + offset;
+  if (far & ((1u << scale) - 1))
+    return false;
+  AbortCheck check{write};
+  uint64_t pa;
+  if (walk_va(uc, far, &pa, &check) || !check.dfsc)
+    return false;                   // valid mapping or insufficient evidence
+  uint32_t esr = (0x25u << 26) | (1u << 25) | (write << 6) | check.dfsc;
+#endif
+  if (!take_exception(uc, pc, EXC_SYNC, esr, far))
+    return false;
+  // The tail of the block (possibly a WFI) never ran. Account only the
+  // retired prefix and charge a tick for the abort itself.
+  m.pending = std::min(m.pending, (pc - m.block_pc) / 4);
+  m.ns += NS_PER_INSN;
+  m.wfe_next = false;
+  m.syncs_taken++;
+  return true;
+}
+#endif
+
 void hook_intr(uc_engine *uc, uint32_t intno, void *) {
   // Unicorn does not deliver guest exceptions (see the reset-entry note).
-  // SMC is answered here (PSCI) and execution goes on after it; BRK and
-  // undefined instructions are taken to EL1's own vectors, which is how a
-  // kernel's WARN() and BUG() work. Anything else stops the core rather
-  // than resume past the faulting instruction.
+  // SMC is answered here (PSCI). BRK, undefined instructions and verified
+  // data aborts enter EL1's vectors. Unknown exceptions stop the core.
   uint64_t pc = 0;
   uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
   uint32_t insn = 0;
+#ifdef CCPLEX_CPU_MMU
+  if (intno == 4 && data_abort(uc, pc))
+    return;
+#endif
   if (intno == 13 || intno == 12) {             // EXCP_SMC (QEMU 5: 13)
     if (read_insn(uc, pc - 4, &insn) && (insn & 0xFFE0001F) == 0xD4000003) {
       psci_call(uc);
@@ -755,7 +868,7 @@ bool start_cpu0(EmuState *state) {
     return false;
   }
   uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_A57);
-#if UC_API_MAJOR > 2 || (UC_API_MAJOR == 2 && UC_API_MINOR >= 1)
+#ifdef CCPLEX_CPU_MMU
   // Translate through the guest's own page tables (the 2.1 default, set
   // explicitly): a kernel runs with its MMU on.
   uc_ctl_tlb_mode(uc, UC_TLB_CPU);
