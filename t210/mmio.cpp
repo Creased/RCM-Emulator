@@ -542,11 +542,11 @@ uint32_t gpio_read(EmuState *state, uint64_t addr) {
     uint32_t inv_duty = (csr >> 16) & 0xFF;   // inverted: 236 = ~0%
     bool spinning = ch_en && !abs_off && inv_duty < 236;
     uint32_t v = (spinning && ((state->emu_usec / 2186ull) & 1ull)) ? (1u << 7) : 0;
-    // PS3 is the gamecard slot's card detect: active low, pulled up. No
-    // cartridge is emulated, so an undriven PS3 reads high ("slot empty") -
-    // it read 0, "cartridge seated", before.
+    // PS3 is the gamecard slot's card detect: active low, pulled up. An
+    // undriven PS3 reads high ("slot empty") unless the input script put a
+    // cartridge in (GAMECARD IN) - it read 0, "cartridge seated", before.
     uint32_t oe = mmio_regs.get(GPIO_BASE + 0x418);
-    if (!(oe & (1u << 3)))
+    if (!(oe & (1u << 3)) && !state->gc_inserted.load())
       v |= 1u << 3;
     // Pins the payload drives itself read back what it drives.
     v = (v & ~oe) | (mmio_regs.get(GPIO_BASE + 0x428) & oe & 0x7F);

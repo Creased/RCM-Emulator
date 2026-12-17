@@ -538,6 +538,9 @@ struct EmuState {
     // configuration instead of 150 ms (a VIA Labs adapter, 2109:0103,
     // raised it after hwtest's 1.5 s wait; 25 s outlasts any wait).
     std::atomic<bool>     dock_late_hpd{false};
+    // A cartridge in the game card slot: PS3, the card-detect line, reads
+    // low. Set by the input script's GAMECARD IN / GAMECARD OUT.
+    std::atomic<bool>     gc_inserted{false};
     std::atomic<uint16_t> usb_pd_voltage_mv{5000};
     std::atomic<uint16_t> usb_pd_amperage_ma{1500};
 

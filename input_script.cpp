@@ -35,6 +35,12 @@
 //     <when> JC L|R BATTERY <0..4>
 //   Rail events are instantaneous. Controls keep their value until changed.
 //
+//     <when> GAMECARD IN | OUT
+//
+//   puts a cartridge in the game card slot, or takes it out: the slot's
+//   card-detect line (PS3) reads low while one is in. Nothing behind it is
+//   emulated; it is the line alone.
+//
 //     <when> SNAP <file>
 //
 //   writes the next guest panel frame to <file>, raw like last_fb.rgba
@@ -69,7 +75,7 @@
 namespace {
 
 enum class Key { Power, VolUp, VolDown, Uart, UartFile, UsbSer, UsbSerFile, Tap, Snap,
-                 WaitUart, JoyCon };
+                 GameCard, WaitUart, JoyCon };
 enum class RailAction { Attach, Button, Stick, Battery };
 
 struct Event {
@@ -104,6 +110,7 @@ const char *key_name(Key k) {
   case Key::UsbSerFile: return "USBSERFILE";
   case Key::Tap: return "TAP";
   case Key::Snap: return "SNAP";
+  case Key::GameCard: return "GAMECARD";
   case Key::WaitUart: return "WAIT_UART";
   case Key::JoyCon: return "JC";
   default: return "VOL-";
@@ -130,6 +137,7 @@ bool parse_key(const std::string &tok, Key *out) {
   if (s == "USBSERFILE") { *out = Key::UsbSerFile; return true; }
   if (s == "TAP" || s == "T") { *out = Key::Tap; return true; }
   if (s == "SNAP") { *out = Key::Snap; return true; }
+  if (s == "GAMECARD" || s == "GC") { *out = Key::GameCard; return true; }
   if (s == "WAIT_UART") { *out = Key::WaitUart; return true; }
   if (s == "JC") { *out = Key::JoyCon; return true; }
   return false;
@@ -298,7 +306,7 @@ bool parse_text(const std::string &text) {
     }
 
     if (ev.key == Key::Uart || ev.key == Key::UartFile || ev.key == Key::UsbSer ||
-        ev.key == Key::UsbSerFile || ev.key == Key::Snap) {
+        ev.key == Key::UsbSerFile || ev.key == Key::Snap || ev.key == Key::GameCard) {
       // Everything after the keyword is the payload; keep interior spacing.
       size_t kpos = raw.find(tok[1]);
       std::string rest = (kpos == std::string::npos)
@@ -425,6 +433,24 @@ void input_script_tick(EmuState &state) {
       }
       if (++g_done == g_events.size()) printf("[input-script] sequence complete\n");
       fflush(stdout);
+      continue;
+    }
+
+    // GAMECARD is one-shot: the card-detect line follows at once.
+    if (ev.key == Key::GameCard) {
+      if (now < ev.at_us)
+        break;
+      bool in = ev.data != "OUT" && ev.data != "out" && ev.data != "0";
+      state.gc_inserted.store(in);
+      ev.pressed = ev.released = true;
+      printf("[input-script] GAMECARD %s @%llu us (%zu/%zu)\n", in ? "IN" : "OUT",
+             (unsigned long long)state.emu_usec, i + 1, g_events.size());
+      fflush(stdout);
+      if (i == g_done) {
+        g_done++;
+        if (g_done == g_events.size())
+          printf("[input-script] sequence complete\n");
+      }
       continue;
     }
 
