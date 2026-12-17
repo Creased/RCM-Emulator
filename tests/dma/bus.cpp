@@ -1,11 +1,13 @@
 // Standalone DMA tests with synthetic, physically addressed page tables.
 #include "t210/dma_bus.h"
 #include "t210/memory_map.h"
+#include "t210/write_tracker.h"
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -38,8 +40,8 @@ uint64_t pde(uint64_t va, uint64_t root = Root) {
   return root + 4 * ((va >> 22) & 1023);
 }
 
-uint64_t pte(uint64_t va) {
-  return Leaf + 4 * ((va >> 12) & 1023);
+uint64_t pte(uint64_t va, uint64_t leaf = Leaf) {
+  return leaf + 4 * ((va >> 12) & 1023);
 }
 
 struct Fixture {
@@ -460,6 +462,78 @@ void high_physical_addresses() {
   CHECK(!f.dma.check(Xusb, Va, 1, false));
   f.fault(high | Va, 76, false, DecodeError);
 }
+
+void split_dram() {
+  // No value initialization: only the last page of this allocation is touched.
+  std::unique_ptr<uint8_t[]> low(new uint8_t[DRAM_WINDOW_SIZE]);
+  auto *tail = low.get() + DRAM_WINDOW_SIZE - 2;
+  tail[0] = tail[1] = 0;
+  std::array<uint8_t, 3 * Page> high{};
+  constexpr uint64_t Base = 1ULL << 32;
+  Fixture f;
+  auto &d = f.dma;
+  d.bind(f.iram.data(), f.iram.size(), low.get(), DRAM_WINDOW_SIZE);
+  CHECK(!d.write(Xusb, Base - 2, Data.data(), Data.size()));
+  f.fault(Base, 77, true, DecodeError);
+  CHECK(!tail[0] && !tail[1]);
+  f.set(Status, DecodeError);
+  d.bind_high(high.data(), high.size());
+  d.reset(); // Reset clears translations but preserves bindings.
+
+  WriteTracker writes;
+  writes.bind(f.iram.data(), low.get(), f.iram.size());
+  writes.bind_high(high.data(), high.size());
+  d.track_writes(&writes);
+  auto initial = writes.generation(tail, 2);
+  CHECK(!writes.generation(tail, 3)); // No contiguous host range here.
+  CHECK(!d.writev(Xusb, {{Base - 2, Data.data(), Data.size()},
+                         {Base + high.size() - 1, Data.data(), 2}}));
+  f.fault(Base + high.size(), 77, true, DecodeError);
+  CHECK(!tail[0] && !high[0] && !high.back());
+  CHECK(writes.generation(tail, 2) == initial && writes.generation(high.data(), 1) == initial);
+  f.set(Status, DecodeError);
+  CHECK(d.write(Xusb, Base - 2, Data.data(), Data.size()));
+  CHECK(!std::memcmp(tail, Data.data(), 2));
+  CHECK(!std::memcmp(high.data(), Data.data() + 2, Data.size() - 2));
+  CHECK(writes.generation(tail, 2) > initial && writes.generation(high.data(), 1) > initial);
+  writes.physical(Base - 1, 2);
+  CHECK(writes.generation(tail, 2) == writes.generation(high.data(), 1));
+  std::array<uint8_t, Data.size()> result{};
+  CHECK(d.read(Xusb, Base - 2, result.data(), result.size()) && result == Data);
+  std::vector<uint8_t *> pages;
+  CHECK(d.map_pages(Xusb, Base - 2, result.size(), false, pages));
+  CHECK(pages.size() == 2 && pages[0] == tail - (Page - 2) && pages[1] == high.data());
+
+  // Both page table levels reside above 4 GiB. Adjacent IOVAs straddle
+  // the physical bank boundary, with no change in the device ASID.
+  constexpr auto root = Base + Page, leaf = Base + 2 * Page;
+  auto put = [&](uint64_t addr, uint32_t word) {
+    CHECK(d.write(DmaClient::Gpu, addr, &word, sizeof(word)));
+  };
+  put(pde(Va, root), entry(leaf, Full | Table));
+  put(pte(Va, leaf), entry(Base - Page));
+  put(pte(Va + Page, leaf), entry(Base));
+  f.set(Asid, 5);
+  f.set(Ptb, entry(root));
+  f.set(XusbAsid, Enable | 5);
+  f.set(TlbConfig, 0x30000030);
+  f.set(PtcConfig, 0x28000F3F);
+  f.set(Config, 1);
+  constexpr auto start = Va + Page - 2;
+  result.fill(0);
+  CHECK(d.read(Xusb, start, result.data(), result.size()) && result == Data);
+  result.fill(0x5a);
+  CHECK(d.write(Xusb, start, result.data(), result.size()));
+  CHECK(tail[1] == 0x5a && high[0] == 0x5a);
+  d.bind_high(nullptr, 0);
+  CHECK(!d.check(Xusb, start, 1, false)); // Neither cache may retain the tables.
+  f.fault(start, 76, false);
+  d.reset();
+  result.fill(0);
+  CHECK(!d.read(Xusb, Base - 2, result.data(), result.size()));
+  CHECK(!result[0] && !result[1]);
+  f.fault(Base, 76, false, DecodeError);
+}
 } // namespace
 
 int main() {
@@ -474,5 +548,6 @@ int main() {
   interrupts();
   sections_and_asids();
   high_physical_addresses();
+  split_dram();
   std::puts("dma bus: PASS");
 }

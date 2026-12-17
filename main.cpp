@@ -9,6 +9,7 @@
  */
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -192,9 +193,23 @@ static uc_engine *setup_emulation(EmuState *state, uint8_t *payload, size_t payl
     // unchanged.
     state->dram_ptr = state->dram_low_ptr + (0xC0000000ULL - DRAM_BASE);
     state->dma.bind(state->iram_ptr, IRAM_SIZE, state->dram_low_ptr, DRAM_WINDOW_SIZE);
+    if (state->dram_4g) {
+        // The 32-bit BPMP can only see the low bank. Map the high bank on
+        // each A57 at power-on, and let bus masters address it through MC.
+        state->dram_high_ptr = zeroed_alloc(DRAM_WINDOW_SIZE);
+        if (!state->dram_high_ptr) {
+            fprintf(stderr, "[error] Failed to allocate high DRAM\n");
+            uc_close(uc);
+            zeroed_free(state->dram_low_ptr, DRAM_WINDOW_SIZE);
+            return nullptr;
+        }
+        state->dma.bind_high(state->dram_high_ptr, DRAM_WINDOW_SIZE);
+    }
     const char *track = std::getenv("RCM_EMU_TRACK_WRITES");
     if (track && !std::strcmp(track, "1")) {
         state->writes.bind(state->iram_ptr, state->dram_low_ptr);
+        if (state->dram_high_ptr)
+            state->writes.bind_high(state->dram_high_ptr, DRAM_WINDOW_SIZE);
         state->dma.track_writes(&state->writes);
         track_cpu_stores(uc, state->writes);
     }
@@ -436,7 +451,7 @@ int main(int argc, char *argv[]) {
     if (argc < 2) {
         picked = payload_picker_run();
         if (picked.empty()) {
-            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--emmc FILE | [--boot0 FILE] [--boot1 FILE] [--rawnand FILE_OR_PREFIX]] [--overlay] [--prod-keys <prod.keys>] [--oem erista|mariko] [--display-diagnostics] [--joycon none|left|right|both] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
+            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--emmc FILE | [--boot0 FILE] [--boot1 FILE] [--rawnand FILE_OR_PREFIX]] [--overlay] [--dram 2G|4G] [--load FILE@ADDR] [--prod-keys <prod.keys>] [--oem erista|mariko] [--display-diagnostics] [--joycon none|left|right|both] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
             fprintf(stderr, "\nControls:\n");
             fprintf(stderr, "  Arrow Up/Down = VOL+/VOL- buttons\n");
             fprintf(stderr, "  Enter         = POWER button\n");
@@ -494,6 +509,13 @@ int main(int argc, char *argv[]) {
             *path = argv[++i];
         } else if (strcmp(argv[i], "--prod-keys") == 0 && i + 1 < argc) {
             prod_keys_path = argv[++i];
+        } else if (strcmp(argv[i], "--dram") == 0) {
+            const char *size = i + 1 < argc ? argv[++i] : "";
+            if (strcmp(size, "2G") && strcmp(size, "4G")) {
+                fprintf(stderr, "[error] --dram expects 2G or 4G\n");
+                return 1;
+            }
+            state.dram_4g = !strcmp(size, "4G");
         } else if (strcmp(argv[i], "--display-diagnostics") == 0) {
             state.display_diagnostics = true;
         } else if (strcmp(argv[i], "--joycon") == 0) {
@@ -688,32 +710,47 @@ int main(int argc, char *argv[]) {
     // --load FILE@ADDR (repeatable): place a file in DRAM before the payload
     // starts, the way a bootloader would have left a kernel and its device
     // tree there. The payload decides what to do with it.
-    for (int i = 2; i + 1 < argc; i++) {
+    for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--load") != 0)
             continue;
-        const char *spec = argv[++i];
+        const char *spec = i + 1 < argc ? argv[++i] : "";
         const char *at = strrchr(spec, '@');
-        if (!at) {
+        char *end = nullptr;
+        errno = 0;
+        uint64_t addr = at ? strtoull(at + 1, &end, 0) : 0;
+        if (!at || at == spec || end == at + 1 || *end || errno || at[1] == '-') {
             fprintf(stderr, "[error] --load expects FILE@ADDR, got '%s'\n", spec);
             return 1;
         }
         std::string path(spec, at - spec);
-        uint64_t addr = strtoull(at + 1, nullptr, 0);
         FILE *f = fopen(path.c_str(), "rb");
         if (!f) {
             fprintf(stderr, "[error] --load cannot open '%s'\n", path.c_str());
             return 1;
         }
-        fseek(f, 0, SEEK_END);
-        long len = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (len < 0 || addr < DRAM_BASE || addr + (uint64_t)len > DRAM_BASE + DRAM_WINDOW_SIZE) {
+        long len = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+        const uint64_t limit = state.dram_high_ptr ? DRAM_4G_END : DRAM_HIGH_BASE;
+        if (len < 0 || fseek(f, 0, SEEK_SET) || addr < DRAM_BASE ||
+            addr >= limit || (uint64_t)len > limit - addr) {
             fprintf(stderr, "[error] --load '%s' (%ld bytes) does not fit in DRAM at 0x%llX\n",
                     path.c_str(), len, (unsigned long long)addr);
             fclose(f);
             return 1;
         }
-        size_t got = fread(state.dram_low_ptr + (addr - DRAM_BASE), 1, (size_t)len, f);
+        size_t got = 0;
+        while (got < (size_t)len) {
+            uint64_t pos = addr + got;
+            bool high = pos >= DRAM_HIGH_BASE;
+            uint8_t *bank = high ? state.dram_high_ptr : state.dram_low_ptr;
+            size_t offset = pos - (high ? DRAM_HIGH_BASE : DRAM_BASE);
+            size_t n = std::min<size_t>(len - got, DRAM_WINDOW_SIZE - offset);
+            if (fread(bank + offset, 1, n, f) != n) {
+                fprintf(stderr, "[error] --load short read from '%s'\n", path.c_str());
+                fclose(f);
+                return 1;
+            }
+            got += n;
+        }
         fclose(f);
         printf("[loader] --load %s: %zu bytes at 0x%08llX\n", path.c_str(), got,
                (unsigned long long)addr);
@@ -768,6 +805,8 @@ int main(int argc, char *argv[]) {
             // Fresh zero pages rather than a memset, which made all 2 GB
             // resident.
             zeroed_reset(state.dram_low_ptr, DRAM_WINDOW_SIZE);
+            if (state.dram_high_ptr)
+                zeroed_reset(state.dram_high_ptr, DRAM_WINDOW_SIZE);
             state.writes.invalidate();
             fill_fb_background(&state);
             size_t reload = state.payload_len;
@@ -1043,6 +1082,8 @@ int main(int argc, char *argv[]) {
     free(g_low_ptr);
     // dram_ptr is a view into dram_low_ptr's block; only free the base once.
     zeroed_free(state.dram_low_ptr, DRAM_WINDOW_SIZE);
+    if (state.dram_high_ptr)
+        zeroed_free(state.dram_high_ptr, DRAM_WINDOW_SIZE);
     free(state.payload_ptr);
     // fb_ptr points inside dram_ptr; do not free separately.
 

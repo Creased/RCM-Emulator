@@ -362,6 +362,8 @@ struct EmuState {
     // for the existing high-DRAM/framebuffer call sites. Free only dram_low_ptr.
     uint8_t *dram_ptr = nullptr;     // view: high DRAM (0xC0000000+)
     uint8_t *dram_low_ptr = nullptr; // owner: base of the whole DRAM window
+    uint8_t *dram_high_ptr = nullptr; // optional 2 GiB above the BPMP address space
+    bool dram_4g = false;
     uint8_t *iram_ptr = nullptr;
     uint8_t *fb_ptr   = nullptr;
     DmaBus dma;

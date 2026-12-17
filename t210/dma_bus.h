@@ -23,6 +23,8 @@ struct DmaWrite {
 class DmaBus {
 public:
   void bind(uint8_t *iram, size_t iram_size, uint8_t *dram, size_t dram_size);
+  // Optional second DRAM bank at 4 GiB. Call after bind(), which detaches it.
+  void bind_high(uint8_t *dram_high, size_t size);
   void reset();
   void set_irq(void (*callback)(bool));
   void track_writes(WriteTracker *tracker) { writes_ = tracker; }
@@ -77,7 +79,7 @@ private:
   struct Window {
     uint8_t *data = nullptr;
     size_t size = 0;
-  } iram, dram;
+  } iram, dram, dram_high;
   struct Span {
     uint8_t *ram;
     const uint8_t *src;

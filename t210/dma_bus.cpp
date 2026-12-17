@@ -51,6 +51,12 @@ int asid_slot(uint32_t off) {
 void DmaBus::bind(uint8_t *ip, size_t isize, uint8_t *dp, size_t dsize) {
   iram = {ip, std::min(isize, size_t(IRAM_SIZE))};
   dram = {dp, std::min(dsize, size_t(DRAM_WINDOW_SIZE))};
+  bind_high(nullptr, 0);
+}
+
+void DmaBus::bind_high(uint8_t *ptr, size_t size) {
+  dram_high = {ptr, std::min(size, size_t(DRAM_WINDOW_SIZE))};
+  // The page directory and leaf tables themselves can be in this bank.
   flush_tlb(0);
   flush_ptc(0);
 }
@@ -183,14 +189,16 @@ bool DmaBus::mc_write(uint32_t off, uint32_t value) {
 }
 
 DmaBus::Window DmaBus::physical(uint64_t address) const {
-  if (address < IRAM_BASE)
-    return {};
-  const bool high = address >= DRAM_BASE;
-  const auto &window = high ? dram : iram;
-  const uint64_t offset = address - (high ? DRAM_BASE : IRAM_BASE);
-  if (!window.data || offset >= window.size)
-    return {};
-  return {window.data + offset, window.size - size_t(offset)};
+  auto slice = [](const Window &window, uint64_t offset) -> Window {
+    if (!window.data || offset >= window.size)
+      return {};
+    return {window.data + offset, window.size - size_t(offset)};
+  };
+  if (address >= DRAM_HIGH_BASE)
+    return slice(dram_high, address - DRAM_HIGH_BASE);
+  if (address >= DRAM_BASE)
+    return slice(dram, address - DRAM_BASE);
+  return address < IRAM_BASE ? Window{} : slice(iram, address - IRAM_BASE);
 }
 
 // Page table fetches are physical. Neither a device mapping nor the CPU MMU
@@ -316,8 +324,11 @@ bool DmaBus::resolve(DmaClient client, uint64_t address, size_t count, bool writ
     if (translate && !walk(asids, address, write, pa, length, attrs))
       return fault(client, address, write, true, attrs);
     auto window = physical(pa);
-    if (length > window.size)
-      return fault(client, pa + window.size, write, false, 0);
+    if (!window.size)
+      return fault(client, pa, write, false, 0);
+    // A physical transfer can straddle 4 GiB in two separate host mappings.
+    // Resolve the next byte before any span is committed.
+    length = std::min(length, window.size);
     if (spans)
       spans->push_back({window.data, src, length});
     address += length;

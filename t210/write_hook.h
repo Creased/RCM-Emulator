@@ -6,7 +6,7 @@
 
 // With UC_TLB_CPU, Unicorn 2.1 reports the translated physical address to
 // this hook. The BPMP and non-MMU CPU guests already use physical addresses.
-inline void track_cpu_stores(uc_engine *uc, WriteTracker &tracker) {
+inline void track_cpu_stores(uc_engine *uc, WriteTracker &tracker, bool high = false) {
   if (!tracker.active())
     return;
   uc_hook hook;
@@ -16,7 +16,7 @@ inline void track_cpu_stores(uc_engine *uc, WriteTracker &tracker) {
       static_cast<WriteTracker *>(opaque)->physical(address, size);
   };
   if (uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, (void *)store, &tracker,
-                  IRAM_BASE, DRAM_BASE + DRAM_WINDOW_SIZE - 1) != UC_ERR_OK) {
+                  IRAM_BASE, (high ? DRAM_4G_END : DRAM_HIGH_BASE) - 1) != UC_ERR_OK) {
     tracker.disable();
     std::fprintf(stderr, "[writes] hook unavailable, using byte comparisons\n");
   }

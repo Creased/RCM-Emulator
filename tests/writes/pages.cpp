@@ -40,7 +40,31 @@ int main() {
   previous = w.generation(d, 12288);
   w.invalidate();
   assert(w.generation(d + 8192, 1) > previous);
+
+  constexpr uint64_t High = 1ULL << 32;
+  uint8_t upper[8194]{};
+  auto *h = upper + 1;
+  assert(!w.generation(h, 1));
+  w.bind_high(h, 8193);
+  previous = w.generation(h, 8193);
+  assert(previous && !w.generation(h + 8192, 2));
+  w.physical(High - 1, 2); // Truncated low bank leaves a gap.
+  w.physical(High + 8192, 2);
+  assert(w.generation(h, 8193) == previous);
+  w.physical(High + 4095, 2);
+  assert(w.generation(h, 1) > previous);
+  assert(w.generation(h, 1) == w.generation(h + 4096, 1));
+  assert(w.generation(h + 8192, 1) == previous);
+  assert(w.generation(d, 12288) == previous);
+  w.host(h + 8192, 1);
+  assert(w.generation(h + 8192, 1) > w.generation(h, 8192));
+  w.bind_high(nullptr, 0);
+  assert(!w.generation(h, 1) && w.generation(d, 1));
+  w.bind_high(h, 8193);
+  w.bind(i, d, 8192, 12288);
+  assert(!w.generation(h, 1));
   w.disable();
-  assert(!w.generation(d, 4096));
+  w.bind_high(h, 8193);
+  assert(!w.active() && !w.generation(d, 4096) && !w.generation(h, 1));
   std::puts("write tracking: PASS");
 }

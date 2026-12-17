@@ -448,15 +448,18 @@ uint64_t entry_vector() {
 }
 
 bool entry_mapped(uint64_t a) {
-  return !(a & 3) && ((a >= DRAM_BASE && a < DRAM_BASE + DRAM_WINDOW_SIZE) ||
+  return !(a & 3) && ((a >= DRAM_BASE && a < DRAM_HIGH_BASE) ||
+                      (g_state->dram_high_ptr && a >= DRAM_HIGH_BASE && a < DRAM_4G_END) ||
                       (a >= IRAM_BASE && a < IRAM_BASE + IRAM_SIZE));
 }
 
 const uint8_t *host_ptr(uint64_t a, uint32_t len) {
   // Valid for the identity map CPU0 runs with before (MMU off) and after
   // (the stub's 1 GiB identity blocks) enabling the MMU.
-  if (a >= DRAM_BASE && a <= DRAM_BASE + DRAM_WINDOW_SIZE - len)
+  if (a >= DRAM_BASE && a < DRAM_HIGH_BASE && len <= DRAM_HIGH_BASE - a)
     return g_state->dram_low_ptr + (a - DRAM_BASE);
+  if (g_state->dram_high_ptr && a >= DRAM_HIGH_BASE && a < DRAM_4G_END && len <= DRAM_4G_END - a)
+    return g_state->dram_high_ptr + (a - DRAM_HIGH_BASE);
   if (a >= IRAM_BASE && a <= IRAM_BASE + IRAM_SIZE - len)
     return g_state->iram_ptr + (a - IRAM_BASE);
   return nullptr;
@@ -1035,6 +1038,9 @@ bool start_core(EmuState *state, unsigned id, uint64_t entry,
   if (err == UC_ERR_OK)
     err = uc_mem_map_ptr(uc, DRAM_BASE, DRAM_WINDOW_SIZE, UC_PROT_ALL,
                          state->dram_low_ptr);
+  if (err == UC_ERR_OK && state->dram_high_ptr)
+    err = uc_mem_map_ptr(uc, DRAM_HIGH_BASE, DRAM_WINDOW_SIZE, UC_PROT_ALL,
+                         state->dram_high_ptr);
   if (err == UC_ERR_OK)
     err = uc_mem_map(uc, RESET_TRAMPOLINE, 0x1000, UC_PROT_READ | UC_PROT_EXEC);
   if (err != UC_ERR_OK) {
@@ -1045,7 +1051,7 @@ bool start_core(EmuState *state, unsigned id, uint64_t entry,
   mmio_map_bus(uc, state);
   uc_mem_write(uc, RESET_TRAMPOLINE, &A64_ERET, sizeof(A64_ERET));
   state->writes.physical(RESET_TRAMPOLINE, sizeof(A64_ERET));
-  track_cpu_stores(uc, state->writes);
+  track_cpu_stores(uc, state->writes, state->dram_high_ptr != nullptr);
 
   // Enter through the private ERET trampoline in both cases. CPU_ON gets
   // a fresh non-secure AArch64 context, equivalent to a firmware handoff.

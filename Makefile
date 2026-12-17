@@ -75,7 +75,7 @@ WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -l
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
 .PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0
-.PHONY: test-smp test-adsp test-i2c test-tmr test-el0
+.PHONY: test-smp test-adsp test-i2c test-tmr test-el0 test-highmem
 
 all: $(OUTPUT)
 
@@ -265,6 +265,12 @@ test-lp0: $(OUTPUT) tests/lp0/state tests/lp0/payload.bin
 	./tests/lp0/state
 	sh tests/lp0/run.sh ./$(OUTPUT) tests/lp0/payload.bin
 
+tests/highmem/payload.bin: tests/highmem/build.sh tests/highmem/payload.c tests/highmem/cpu0.S tests/ccplex/link.ld
+	sh tests/highmem/build.sh
+
+test-highmem: $(OUTPUT) tests/highmem/payload.bin
+	sh tests/highmem/run.sh ./$(OUTPUT) tests/highmem/payload.bin
+
 tests/smp/gic: tests/smp/gic.cpp t210/gic.o
 	$(CXX) $(CXXFLAGS) -o $@ tests/smp/gic.cpp t210/gic.o
 
@@ -284,7 +290,7 @@ test-i2c: $(OUTPUT) tests/i2c/payload.bin
 test-tmr: $(OUTPUT) tests/tmr/payload.bin
 	sh tests/tmr/run.sh ./$(OUTPUT) tests/tmr/payload.bin
 
-test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0 test-smp test-adsp test-i2c test-tmr test-el0 tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
+test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0 test-smp test-adsp test-i2c test-tmr test-el0 test-highmem tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
@@ -298,6 +304,7 @@ clean:
 	      $(KERNEL_PAYLOADS) tests/kernelcpu/out.log tests/kernelcpu/out_portable.log \
 	      $(MMU_PAYLOADS) tests/mmufault/out_*.log \
 	      $(EL0_PAYLOADS) tests/el0/out_*.log \
+	      tests/highmem/payload.bin tests/highmem/out_*.log \
 	      tests/gpu/memory tests/gpu/memory.d tests/gpu/payload.elf tests/gpu/payload.bin tests/gpu/out_*.log \
 	      tests/writes/pages tests/writes/pages.d tests/writes/payload.elf tests/writes/payload.bin tests/writes/out_*.log \
 	      tests/lp0/state tests/lp0/state.d tests/lp0/payload.elf tests/lp0/payload.bin tests/lp0/out_*.log \

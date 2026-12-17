@@ -87,8 +87,8 @@ Mapped explicitly in `setup_emulation()`:
 | Range                       | Size    | Purpose                             |
 | --------------------------- | ------- | ----------------------------------- |
 | `0x40000000 – 0x40040000`   | 256 KB  | IRAM (payload + IPL stack)          |
-| `0x80000000 – 0x90000000`   | 256 MB  | DRAM low                            |
-| `0xC0000000 – 0xFFFFFFFF`   | 1 GB    | DRAM high (covers FB at 0xF5A00000) |
+| `0x80000000 – 0xFFFFFFFF`   | 2 GiB   | Shared DRAM including the framebuffer at 0xF5A00000 |
+| `0x100000000 – 0x17FFFFFFF` | 2 GiB   | Optional A57 and DMA bank with `--dram 4G` |
 | `0x00000000 – 0x01000000`   | 16 MB   | low scratch (some null derefs)      |
 | `0x7C010000 – 0x7C020000`   | 64 KB   | TZRAM (shared with CPU0)            |
 | Peripheral windows          | 4 KB ea | `uc_mmio_map` callbacks             |
