@@ -130,8 +130,32 @@ struct UartPort {
   uint8_t  mcr       = 0;      // last MCR write; bit 4 = internal loopback
   uint8_t  msr_delta = 0;      // MSR bits 3:0: set on change, cleared on read
   bool     cts       = false;  // peer drove its RTS_N low -> MSR bit 4
+  bool     thre_irq  = false;  // THR became empty since the last THRE IIR read
 };
 static UartPort uart_ports[EmuState::N_UARTS];
+
+// RX is a level, with priority over the latched THRE interrupt. Console
+// input arrives in batches, so even a single byte is immediately readable.
+static uint8_t uart_irq_id(const EmuState *state, int port) {
+  const UartPort &up = uart_ports[port];
+  if ((up.ier & 1) && !state->uart_rx_fifo[port].empty())
+    return 4;
+  return up.thre_irq ? 2 : 1;
+}
+
+static void uart_update_irq(const EmuState *state, int port) {
+  if (port == 1)
+    gic_set_spi(37, uart_irq_id(state, port) != 1); // UART-B, level high
+}
+
+void uart_tick(EmuState *state) {
+  // A terminal, script or attached rail can supply data between A57 slices
+  // while the guest is sleeping with interrupts enabled.
+  if (auto *rail = state->uart_rail(1))
+    if (!(uart_ports[1].mcr & 0x10))
+      joycon_tick(*rail, state->emu_usec, state->uart_rx_fifo[1]);
+  uart_update_irq(state, 1);
+}
 
 // Port index for an address inside one of the five 0x40-byte blocks, or -1
 // for the gaps between them.
@@ -2292,6 +2316,7 @@ uint32_t misc_read(EmuState *state, uint64_t addr) {
     if (auto *rail = state->uart_rail(port)) {
       if (!(up.mcr & 0x10))
         joycon_tick(*rail, state->emu_usec, state->uart_rx_fifo[port]);
+      uart_update_irq(state, port);
     }
 
     if (offset == 0x14) {
@@ -2341,12 +2366,12 @@ uint32_t misc_read(EmuState *state, uint64_t addr) {
       // IIR, read-only (FCR is the write-only register at the same offset):
       // 7:6 set while the FIFOs are enabled, then the highest-priority
       // pending interrupt - received data, then THR empty - or 1 for none.
-      uint32_t iir = (up.fcr & 0x01) ? 0xC0 : 0x00;
-      if ((up.ier & 0x01) && !state->uart_rx_fifo[port].empty())
-        return iir | 0x04;
-      if (up.ier & 0x02)
-        return iir | 0x02;
-      return iir | 0x01;
+      uint8_t id = uart_irq_id(state, port);
+      if (id == 2) {
+        up.thre_irq = false;
+        uart_update_irq(state, port);
+      }
+      return ((up.fcr & 1) ? 0xC0 : 0) | id;
     }
 
     if (offset == 0x00) {
@@ -2355,6 +2380,7 @@ uint32_t misc_read(EmuState *state, uint64_t addr) {
       if (!state->uart_rx_fifo[port].empty()) {
         uint8_t b = state->uart_rx_fifo[port].front();
         state->uart_rx_fifo[port].pop_front();
+        uart_update_irq(state, port);
         return b;
       }
       return 0;
@@ -4765,12 +4791,16 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
   } else if (offset == 0x04 && dlab) {
     up.divisor = (uint16_t)((up.divisor & 0x00FF) | ((val & 0xFF) << 8));
   } else if (offset == 0x04) {
+    // Empty on enable. Rewriting an unchanged IER cannot rearm a THRE
+    // interrupt that has already been acknowledged through IIR.
+    if ((up.ier ^ val) & 2)
+      up.thre_irq = (val & 2) != 0;
     up.ier = (uint8_t)val;
   } else if (offset == 0x08) {
     up.fcr = (uint8_t)val;
     // Honour RX_CLR for attached devices. On console ports the unconditional
     // RX_CLR in bdk's uart_init() would otherwise eat scripted keystrokes.
-    if ((val & 0x02) && (port == UART_D || rail))
+    if ((val & 0x02) && (port == UART_D || rail || (up.mcr & 0x10) || (up.ier & 1)))
       state->uart_rx_fifo[port].clear();
   } else if (offset == 0x10) {
     uint8_t old_mcr = up.mcr;
@@ -4783,10 +4813,13 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
       up.msr_delta |= 0x0F;
   }
 
-  if (offset != 0 || dlab)
+  if (offset != 0 || dlab) {
+    uart_update_irq(state, port);
     return;
+  }
 
   uint8_t b = (uint8_t)val;
+  up.thre_irq = (up.ier & 2) != 0; // synchronous transmission completed
   if (up.mcr & 0x10) {
     // Internal loopback: the byte is tied straight back to this port's own
     // receiver inside the controller and never reaches a pad. It must NOT be
@@ -4794,8 +4827,11 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
     // desyncs on the A5 5A 00 FF test pattern - and it must not reach the TX
     // log either, since it is not something the payload actually transmitted.
     state->uart_rx_fifo[port].push_back(b);
+    uart_update_irq(state, port);
     return;
   }
+
+  uart_update_irq(state, port);
 
   // Wired Joy-Con packets use the pins exclusively. Keep the console
   // text history clean while a controller owns this port.

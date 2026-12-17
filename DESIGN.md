@@ -683,9 +683,11 @@ keeps a separate state per port:
 - RX is sourced from `EmuState::uart_rx_fifo[idx]`, populated by the UART
   console window's "Send" button. The LSR at offset `0x14` returns
   `THRE | TMTY (0x60)` plus `RDR (0x01)` when the FIFO is non-empty, and
-  reads of the THR/RBR alias at offset `0x00` pop one byte. Polling loops
-  in the payload (`uart_recv` etc.) terminate naturally without needing
-  any IRQ wiring.
+  reads of the THR/RBR alias at offset `0x00` pop one byte.
+- UART-B drives GIC SPI 37. RX stays asserted while data is queued and
+  takes priority over transmitter empty (THRE). Reading IIR acknowledges
+  THRE only when it was the reported source. Console and scripted input
+  refresh the line before each A57 slice so a sleeping core can wake.
 
 For TE, `gfx_putc` was patched in TE source to mirror each FB-bound character
 to its UART port, so script `print` and `println` calls show up directly in

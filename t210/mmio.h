@@ -41,6 +41,8 @@ void mmio_unmap_bus(uc_engine *uc);
 bool mmio_map_page(uc_engine *uc, EmuState *state, uint64_t page);
 // Both display clocks, interrupt latches, host1x syncpoints and scanout.
 void display_tick(EmuState *state);
+// Refresh UART-B interrupt state for bytes supplied between guest slices.
+void uart_tick(EmuState *state);
 
 // Sample VOL+ after an input change and service BPMP deadlines in guest time.
 void bpmp_sample_gpio(EmuState *state, bool clear = false);
