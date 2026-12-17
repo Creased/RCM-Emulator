@@ -375,6 +375,7 @@ support (tested with 2.1.3), both cross compilers, Python 3, `dtc` and
 sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb 2g
 sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb 4g
 sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb smp
+sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb panel
 ```
 
 `2g` and `4g` use one A57. `smp` uses four A57s and 4 GiB. Each run checks
@@ -382,6 +383,11 @@ the memory size and CPU count Linux reports. A small static [PID 1](tests/linux/
 runs `uname` and `cat /etc/issue` from `/etc/rc`, then accepts `help` through
 `/dev/console`. The test stops after receiving the reply on UART-B. See
 `tests/linux/out_*.log` for the boot logs.
+
+The `panel` profile adds a framebuffer test to the 2 GiB boot. PID 1
+maps `/dev/fb0`, paints four quadrants and presents the frame. The runner
+checks all 921,600 pixels in the emulator's panel capture. The same `fb`
+command is available from the live serial console.
 
 For a live console, build the same initramfs and open the UART window
 with `C`. Select UART-B and send `help` followed by a carriage return.
@@ -395,9 +401,11 @@ sh linux/mkdtb.sh tegra210-odin.dtb linux/odin-smp.dtb tests/linux/initramfs.cpi
     --load tests/linux/initramfs.cpio@0x88000000
 ```
 
-This exercises a serial shell with built-in commands. L4T 4.9.140 still
-reports display clock, touchscreen calibration and audio codec warnings.
-The test does not cover a graphical desktop or a distribution root filesystem.
+L4T 4.9.140 exposes the built-in panel through fbdev, reports touch input
+through the touchscreen driver, and registers the ALC5639 sound card.
+Coverage is limited to framebuffer scanout, serial shell commands, touch
+events and audio device registration. Desktop acceleration, distribution
+root filesystems and Linux PCM streaming remain unverified.
 
 ### AArch64 exception delivery
 

@@ -27,6 +27,7 @@ def archive(init):
         entry(name, stat.S_IFDIR | 0o755)
     entry("dev/console", stat.S_IFCHR | 0o600, device=(5, 1))
     entry("dev/kmsg", stat.S_IFCHR | 0o600, device=(1, 11))
+    entry("dev/fb0", stat.S_IFCHR | 0o600, device=(29, 0))
     entry("etc/issue", stat.S_IFREG | 0o644, b"RCM-Emulator ARM64 Linux\n")
     entry("etc/rc", stat.S_IFREG | 0o644, b"uname\ncat /etc/issue\n")
     entry("init", stat.S_IFREG | 0o755, init)

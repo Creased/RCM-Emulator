@@ -465,10 +465,13 @@ one-shot and in parts, AES-ECB and the RNG.
 
 ### Touchscreen (`t210/i2c3.cpp`)
 
-Stub of the STMFTS controller at I²C address `0x49` on I²C3. SDL mouse events
+The STMFTS controller is at I²C address `0x49` on I²C3. SDL mouse events
 are translated into FTS4 `MULTI_TOUCH_ENTER`, `MOTION` and `LEAVE` records
-with a 1-indexed finger ID, then queued via the atomic flags in `EmuState`.
-The CPU thread drains them on the next I²C read.
+with a 1-indexed finger ID, then queued in `EmuState`. A device read moves
+them into the event FIFO. Linux can enable the active-low PX1 interrupt
+over I²C. GPIO bank 5 routes it to SPI 87 while either queue holds an event.
+FTS4 tuning and channel queries produce the expected event records with
+synthetic electrode counts. See the [L4T FTS4 driver](https://github.com/CTCaer/switch-l4t-kernel-4.9/blob/2d0059fd3167a8df756de2aa0489d4aa70a9fc15/drivers/input/touchscreen/stm/ftm4_ts.c).
 
 ### GPIO buttons and MAX77620 PMIC
 
@@ -550,6 +553,11 @@ maps to the BQ24193 INLIMIT bucket whose decode formula yields back
 2000 mA. Round-trip clean. The encoders mirror the `*_get_property()`
 formulas in Hekate. If those units change upstream, re-derive ours from
 the same source.
+
+The ALC5639 codec on I²C1 at `0x1C` is powered by PZ4. Normal and packet
+access both use an 8-bit register index with a 16-bit big-endian value.
+The model supplies the hardware ID, reset behavior and idle jack status
+needed for the L4T codec probe and ASoC card registration.
 
 #### Packet-mode I²C (BM92T36)
 
@@ -827,14 +835,12 @@ and a `qemu-io` write lands in the SD image.
   function nibble after `display_init`. The previous behaviour
   (hardcoded `return 0`) silently dropped the muxed function bits and
   made any read-back-style probe see all zeros.
-- **PLLs.** PLLP and PLLD always read as measured on a console in RCM (up
-  and locked). The other `_BASE` registers read as measured until the
-  payload programs them (PLLM up but unlocked on Erista, the rest down),
-  then read back what was written, dividers included, with LOCK set
-  whenever ENABLE is. That includes PLLMB, which Minerva moves the EMC onto
-  for a frequency change, and PLLC4, which clocks the eMMC at HS200/HS400
-  (not while its IDDQ bit is set); PLLC2, PLLC3, PLLDP and PLLA1 lock the
-  same way.
+- **PLLs.** PLLP and PLLD start enabled and locked, as observed in RCM.
+  PLLD keeps its programmed dividers and drops lock when disabled or in
+  IDDQ. PLLC2, PLLC3 and PLLA1 expose lock at bit 26 after enable, reset
+  release and exit from IDDQ. PLLMB supplies the EMC during a Minerva
+  frequency change. PLLC4 clocks HS200 and HS400 eMMC after exiting IDDQ.
+  See the [Tegra210 clock driver](https://github.com/CTCaer/switch-l4t-kernel-4.9/blob/2d0059fd3167a8df756de2aa0489d4aa70a9fc15/drivers/clk/tegra/clk-tegra210.c).
 - **KFUSE.** `STATE` returns `DONE | CRCPASS` immediately so the BDK function
   `kfuse_wait_ready` doesn't hang.
 - **TSEC.** `DMATRFCMD_IDLE` is reported set, and the keygen status word is

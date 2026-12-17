@@ -6,15 +6,24 @@ enum {
     AT_FDCWD = -100, EINTR = 4, LINE = 256
 };
 
-static long call(long nr, long a, long b, long c, long d) {
+int fb_cmd(int out, int fd);
+
+long call6(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
     register long x2 __asm__("x2") = c;
     register long x3 __asm__("x3") = d;
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3)
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
                      : "memory", "cc");
     return x0;
+}
+
+static long call(long nr, long a, long b, long c, long d) {
+    return call6(nr, a, b, c, d, 0, 0);
 }
 
 static int open_file(const char *path, int flags) {
@@ -41,7 +50,7 @@ static void write_bytes(int fd, const char *p, long len) {
     }
 }
 
-static void put(int fd, const char *s) {
+void put(int fd, const char *s) {
     const char *end = s;
     while (*end) ++end;
     write_bytes(fd, s, end - s);
@@ -95,11 +104,17 @@ static int command(int out, char *cmd) {
         return uname_cmd(out);
     if (equal(cmd, "cat"))
         return cat_cmd(out, arg);
+    if (equal(cmd, "fb")) {
+        int fd = open_file("/dev/fb0", 2);
+        int result = fb_cmd(out, fd);
+        if (fd >= 0) call(SYS_close, fd, 0, 0, 0);
+        return result;
+    }
     if (equal(cmd, "echo")) {
         put(out, arg);
         put(out, "\n");
     } else if (equal(cmd, "help")) {
-        put(out, "help | echo TEXT | uname | cat FILE | halt | exit\n");
+        put(out, "help | echo TEXT | uname | cat FILE | halt | exit | fb\n");
     } else if (equal(cmd, "halt") || equal(cmd, "exit")) {
         /* Exiting PID 1 would panic Linux. Request POWER_OFF instead. */
         call(SYS_reboot, 0xFEE1DEAD, 0x28121969, 0x4321FEDC, 0);

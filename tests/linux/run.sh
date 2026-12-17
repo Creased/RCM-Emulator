@@ -2,12 +2,12 @@
 # Optional L4T smoke test. Needs an MMU-capable emulator, dtc and fdtput.
 set -eu
 usage() {
-    echo "usage: sh $0 ./rcm_emu IMAGE tegra210-odin.dtb [2g|4g|smp]" >&2
+    echo "usage: sh $0 ./rcm_emu IMAGE tegra210-odin.dtb [2g|4g|smp|panel]" >&2
     exit 2
 }
 [ "$#" -ge 3 ] && [ "$#" -le 4 ] || usage
 mode=${4:-2g}
-case $mode in 2g|4g|smp) ;; *) usage ;; esac
+case $mode in 2g|4g|smp|panel) ;; *) usage ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 boot="$here/../../linux"
 EMU=$1
@@ -21,23 +21,30 @@ LOG=${LOG:-$here/out_$mode.log}
 cp "$boot/boot.c" "$boot/shim.S" "$boot/link.ld" "$boot/build.sh" .
 sh ./build.sh
 sh "$here/build.sh" initramfs.cpio
-BOOTARGS= sh "$boot/mkdtb.sh" "$dtb" board.dtb initramfs.cpio "$mode"
+profile=$mode
+if [ "$mode" = panel ]; then profile=2g; fi
+BOOTARGS= sh "$boot/mkdtb.sh" "$dtb" board.dtb initramfs.cpio "$profile"
 set --
-if [ "$mode" != 2g ]; then
+if [ "$profile" != 2g ]; then
     set -- --dram 4G
 fi
 
 # Send a command through the 8250 driver after the file-backed script.
 # The help text can only be produced by a command read from /dev/console.
 printf '%s\n' '0 WAIT_UART 65000 RCM_INIT rc complete' '+20 UART help\r' >input.txt
+if [ "$mode" = panel ]; then
+    printf '%s\n' '+0 WAIT_UART 3000 help | echo TEXT' '+20 UART fb\r' \
+        '+0 WAIT_UART 10000 RCM_FB painted 720x1280' '+20 SNAP panel.rgba' >>input.txt
+fi
 ready() {
-    LC_ALL=C awk -v mode="$mode" '
-        /Kernel panic|RCM_INIT rc FAILED|exception entry is not modelled/ { failed = 1 }
+    LC_ALL=C awk -v mode="$mode" -v profile="$profile" '
+        /Kernel panic|RCM_INIT rc FAILED|RCM_FB FAIL|exception entry is not modelled/ { failed = 1 }
+        /^\[snap\] panel\.rgba/ && painted { captured = 1 }
         /^\[uartB\]/ {
             if (/Memory: [0-9]+K\/[0-9]+K available/) {
                 split($0, parts, "K/")
                 total = parts[2] + 0
-                if (mode == "2g") memory = total > 1900000 && total <= 2097152
+                if (profile == "2g") memory = total > 1900000 && total <= 2097152
                 else memory = total > 4000000 && total <= 4194304
             }
             if (/Brought up 1 CPUs|SMP: Total of 1 processors activated/) single = 1
@@ -50,8 +57,12 @@ ready() {
             else if (step == 5 && /RCM_INIT rc complete/) step = 6
             else if (step == 6 && /rcm#[[:space:]]*$/) step = 7
             else if (step == 7 && /help \| echo TEXT \| uname \| cat FILE \| halt \| exit/) step = 8
+            else if (step == 8 && /RCM_FB painted 720x1280/) painted = 1
         }
-        END { exit !(!failed && step == 8 && memory && (mode == "smp" ? quad : single)) }
+        END {
+            exit !(!failed && step == 8 && memory && (mode == "smp" ? quad : single) &&
+                   (mode != "panel" || captured))
+        }
     ' "$LOG"
 }
 
@@ -65,13 +76,16 @@ pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$test_work"' EXIT
 while ! ready; do
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
-    if grep -aqE 'RCM_INIT rc FAILED|Kernel panic|exception entry is not modelled' "$LOG"; then break; fi
+    if grep -aqE 'RCM_INIT rc FAILED|RCM_FB FAIL|Kernel panic|exception entry is not modelled' "$LOG"; then break; fi
     sleep 1
 done
 if ready; then
+    if [ "$mode" = panel ]; then
+        python3 "$here/check_panel.py" panel.rgba
+    fi
     echo "  ok    Linux $mode ran uname, cat and a command from UART-B"
     exit 0
 fi
-echo "  FAIL  Linux $mode did not reach the expected prompt (see $LOG)" >&2
+echo "  FAIL  Linux $mode did not finish (see $LOG)" >&2
 tail -n 20 "$LOG" >&2
 exit 1
