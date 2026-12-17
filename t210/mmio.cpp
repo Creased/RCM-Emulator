@@ -3088,7 +3088,7 @@ static bool bpmp_timer_reg(uint32_t off) {
 
 static void tmr_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t off = (uint32_t)(addr - TMR_BASE);
-  if (off >= 0x90 && off < 0xB0) { // TMR10..13 remain CPU0 clock events.
+  if (off >= 0x90 && off < 0xB0) { // CCPLEX clock events
     ccplex_tmr_write(off, val);
   } else if (bpmp_timer_reg(off)) {
     bpmp_tick(state);
@@ -4656,6 +4656,8 @@ uint32_t mmio_bus_read(EmuState *state, uint64_t address, unsigned size) {
       return mmio_regs.get(address, 0x0000000C);
     if (bpmp_timer_reg(off))
       return state->bpmp_events.timer_read(off, state->emu_usec);
+    if (off >= 0x90 && off < 0xB0)
+      return ccplex_tmr_read(off);
     if (off != 0x10)
       return mmio_regs.get(address);
     return g_bus_master == BUS_BPMP ? bpmp_timerus_read(state)

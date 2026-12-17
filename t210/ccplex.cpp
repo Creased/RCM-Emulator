@@ -193,42 +193,57 @@ bool held() { return (cluster.rst_cpug & (RST_CPU_MASK(0) | RST_SHARED)) != 0; }
 // timers never see one.
 static constexpr uint64_t CNT_HZ = 19200000;
 
-uint64_t cnt_now() { return cores[current_cpu].ns * 12 / 625; }
+uint64_t cnt_from_ns(uint64_t ns) { return ns * 12 / 625; }
+uint64_t cnt_now() { return cnt_from_ns(cores[current_cpu].ns); }
 
-// TMR10..13 (see ccplex.h): PTV bit 31 EN, bit 30 PER, 28:0 the count of
-// microseconds in the n+1 scheme (TRM 8.7.1); PCR bit 30 clears the
-// interrupt. These are shared devices, unlike the generic timers.
-struct CpuTmr { uint32_t ptv = 0; uint64_t armed_ns = 0; bool pending = false; };
-CpuTmr cpu_tmr[4];
-
-uint64_t tmr_deadline(const CpuTmr &t) {
-  return t.armed_ns + ((uint64_t)(t.ptv & 0x1FFFFFFF) + 1) * 1000;
+uint64_t ns_of_cnt(uint64_t c) {
+  return c > (UINT64_MAX - 11) / 625 ? UINT64_MAX : (c * 625 + 11) / 12;
 }
 
-void cpu_tmrs_update() {
-  Core &m = cores[current_cpu];
+// TMR10..13 count clk_m cycles at 19.2 MHz on this board. L4T programs
+// 19199 for a 1 ms tick. Keep deadlines in cycles so that periodic reloads
+// preserve the clock phase, even for periods shorter than one microsecond.
+constexpr uint32_t TmrEnable = 1u << 31, TmrPeriodic = 1u << 30;
+constexpr uint32_t TmrCount = 0x1FFFFFFF, TmrInterrupt = 1u << 30;
+struct CpuTmr {
+  uint32_t ptv = 0;
+  uint64_t expiry = UINT64_MAX;
+  bool pending = false;
+  uint32_t period() const { return (ptv & TmrCount) + 1; }
+};
+CpuTmr cpu_tmr[4];
+uint64_t tmr_clock = 0;
+
+void cpu_tmrs_update(uint64_t now) {
+  // A sibling starting its slice may still be behind the shared devices.
+  if (now <= tmr_clock)
+    return;
+  tmr_clock = now;
   for (int i = 0; i < 4; i++) {
     CpuTmr &t = cpu_tmr[i];
-    if ((t.ptv & (1u << 31)) && m.ns >= tmr_deadline(t)) {
-      t.pending = true;
-      if (t.ptv & (1u << 30)) {
-        uint64_t per = ((uint64_t)(t.ptv & 0x1FFFFFFF) + 1) * 1000;
-        t.armed_ns += ((m.ns - t.armed_ns) / per) * per;
-      } else {
-        t.ptv &= ~(1u << 31);
-      }
+    if (now < t.expiry)
+      continue;
+    t.pending = true;
+    gic_set_spi(176 + i, true);
+    if (t.ptv & TmrPeriodic) {
+      uint64_t periods = 1 + (now - t.expiry) / t.period();
+      t.expiry += periods * t.period();
+    } else {
+      t.ptv &= ~TmrEnable;
+      t.expiry = UINT64_MAX;
     }
-    gic_set_spi(176 + i, t.pending);
   }
 }
-uint64_t ns_of_cnt(uint64_t c) {
-  return c > UINT64_MAX / 625 ? UINT64_MAX : (c * 625 + 11) / 12;
+
+void sync_bus_timers() {
+  cpu_tmrs_update(g_bus_master == BUS_CPU0 ? cnt_now()
+                                           : cnt_from_ns(g_state->emu_usec * 1000));
 }
 
 void timers_update() {
   Core &m = cores[current_cpu];
-  cpu_tmrs_update();
   uint64_t p = cnt_now(), v = p - m.cntvoff;
+  cpu_tmrs_update(p);
   bool pt = (m.cntp_ctl & 1) && p >= m.cntp_cval;
   bool vt = (m.cntv_ctl & 1) && v >= m.cntv_cval;
   gic_set_ppi(GIC_PPI_PTIMER, pt && !(m.cntp_ctl & 2));
@@ -240,8 +255,8 @@ uint64_t next_timer_ns() {
   Core &m = cores[current_cpu];
   uint64_t t = UINT64_MAX;
   for (const CpuTmr &c : cpu_tmr)
-    if (c.ptv & (1u << 31))
-      t = std::min(t, tmr_deadline(c));
+    if (!c.pending && (c.ptv & TmrEnable))
+      t = std::min(t, ns_of_cnt(c.expiry));
   if ((m.cntp_ctl & 3) == 1)
     t = std::min(t, ns_of_cnt(m.cntp_cval));
   if ((m.cntv_ctl & 3) == 1) {
@@ -1072,6 +1087,7 @@ void ccplex_reset(EmuState *state) {
   }
   for (auto &timer : cpu_tmr)
     timer = CpuTmr{};
+  tmr_clock = 0;
   cluster = Cluster{};
   current_cpu = 0;
   gic_reset();
@@ -1199,19 +1215,31 @@ void ccplex_bus_tick(EmuState *state) {
 uint64_t ccplex_now_us() { return cores[current_cpu].ns / 1000; }
 
 void ccplex_tmr_write(uint32_t off, uint32_t val) {
-  Core &m = cores[current_cpu];
-  if (off < 0x90 || off >= 0xB0)
+  if (off < 0x90 || off >= 0xB0 || (off & 3))
     return;
-  CpuTmr &t = cpu_tmr[(off - 0x90) / 8];
-  if ((off - 0x90) % 8 == 4) {            // PCR
-    if (val & (1u << 30)) {
+  sync_bus_timers();
+  int id = (off - 0x90) / 8;
+  CpuTmr &t = cpu_tmr[id];
+  if (off & 4) {                          // PCR, W1C
+    if (val & TmrInterrupt) {
       t.pending = false;
-      gic_set_spi(176 + (int)((off - 0x90) / 8), false);
+      gic_set_spi(176 + id, false);
     }
     return;
   }
-  t.ptv = val;                            // PTV: (re)armed now
-  t.armed_ns = g_bus_master == BUS_CPU0 ? m.ns : g_state->emu_usec * 1000;
+  t.ptv = val & (TmrEnable | TmrPeriodic | TmrCount);
+  t.expiry = t.ptv & TmrEnable ? tmr_clock + t.period() : UINT64_MAX;
+}
+
+uint32_t ccplex_tmr_read(uint32_t off) {
+  if (off < 0x90 || off >= 0xB0 || (off & 3))
+    return 0;
+  sync_bus_timers();
+  const CpuTmr &t = cpu_tmr[(off - 0x90) / 8];
+  if (!(off & 4))
+    return t.ptv;
+  uint32_t pcv = t.ptv & TmrEnable ? uint32_t(t.expiry - tmr_clock - 1) : 0;
+  return pcv | (t.pending ? TmrInterrupt : 0);
 }
 
 bool ccplex_cpu0_running() { return cores[0].power == Power::Running; }

@@ -59,8 +59,9 @@ bool     ccplex_cpu0_running();
 bool     ccplex_any_running();
 
 // TMR10..TMR13 (TMR base + 0x90..0xAF): the timers Tegra210 kernels use as
-// per-CPU clock event devices. Their interrupts go to GIC SPI 176..179 on
-// the cluster's timeline.
+// per-CPU clock event devices. They count 19.2 MHz cycles and drive GIC SPI
+// 176..179. The BPMP and A57s share the same PTV and PCR registers.
+uint32_t ccplex_tmr_read(uint32_t off);
 void     ccplex_tmr_write(uint32_t off, uint32_t val);
 
 // Advance each running A57 to `until_us`, the BPMP's current time.

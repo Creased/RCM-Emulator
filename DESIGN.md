@@ -844,7 +844,10 @@ and a `qemu-io` write lands in the SD image.
   into SHADOW_SECONDS. [TMR0–9](t210/bpmp_events.cpp) use 64-bit deadlines
   with a period of PTV[28:0] + 1 microseconds. The timer line stays pending
   until a write of bit 30 to PCR. Multiple periods can elapse during a sleep
-  without losing the reload phase. TMR10–13 remain CPU0 clock events.
+  without losing the reload phase. TMR10–13 use the 19.2 MHz oscillator
+  and drive SPIs 176–179 on the CCPLEX. A periodic count of 19199 gives
+  Linux a 1 ms tick. A late PCR acknowledgement clears the interrupt
+  without shifting the next deadline.
 - **Legacy interrupts.** Each of six ICTLR banks combines device levels
   and forced interrupts. The COP enable mask and class select normal IRQs.
   `EVP_COP_IRQ_STS` reports the lowest active ID. PX6 on GPIO6 supports

@@ -400,6 +400,7 @@ make test-lp0                               # Power wake, retention, masked and 
 make test-smp                               # Four A57s, PSCI, SGIs and private timer interrupts
 make test-adsp                              # A9 reset, clock gating, mailbox IRQs and APE SMMU
 make test-i2c                               # Packet FIFO, masked interrupts and missing slaves
+make test-tmr                               # TMR10–13 clock rate, acknowledgement and periodic reload
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
