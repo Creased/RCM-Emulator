@@ -189,6 +189,7 @@ static uc_engine *setup_emulation(EmuState *state, uint8_t *payload, size_t payl
     // view into the same block, so existing 0xC0000000-relative code is
     // unchanged.
     state->dram_ptr = state->dram_low_ptr + (0xC0000000ULL - DRAM_BASE);
+    state->dma.bind(state->iram_ptr, IRAM_SIZE, state->dram_low_ptr, DRAM_WINDOW_SIZE);
 
     // ---- Map Framebuffer pointer ----
     state->fb_ptr = state->dram_low_ptr + (FB_BASE - DRAM_BASE);

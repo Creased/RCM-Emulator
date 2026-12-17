@@ -2483,6 +2483,9 @@ uint32_t misc_read(EmuState *state, uint64_t addr) {
   // MC
   if (addr >= MC_BASE && addr < MC_BASE + MC_SIZE) {
     uint32_t offset = (uint32_t)(addr - MC_BASE);
+    uint32_t result;
+    if (state->dma.mc_read(offset, result))
+      return result;
     if (offset == 0x65C)
       return 0x40000000; // MC_IRAM_BOM: set to bridge IRAM boundary
     // MC_EMEM_CFG (0x50) holds the external memory size in MB. Payloads that
@@ -2605,30 +2608,7 @@ uint32_t misc_read(EmuState *state, uint64_t addr) {
   return 0;
 }
 
-// Where a single-buffer data phase (EXT_CSD, CMD6 status, ACMD13, SCR) lands.
-// Tegra's SDMA takes its system address from 0x58 (bdk _sdmmc_dma_init
-// writes it there, SD Host Controller v4 style), falling back to the
-// standard 0x00 SDMA register. Under ADMA2 it is the first descriptor's
-// buffer: 32-bit address in an 8-byte descriptor, 64-bit in a 12-byte one.
-static uint64_t sdmmc_dma_target(uc_engine *uc, uint8_t hostctl,
-                                 uint64_t adma_addr, uint32_t sysad) {
-  uint32_t dmasel = hostctl & 0x18;
-  if (dmasel == 0x10 || dmasel == 0x18) {
-    uint8_t d[12] = {0};
-    if (uc_mem_read(uc, adma_addr, d, dmasel == 0x18 ? 12 : 8) != UC_ERR_OK)
-      return 0;
-    uint64_t a = (uint64_t)d[4] | ((uint64_t)d[5] << 8) |
-                 ((uint64_t)d[6] << 16) | ((uint64_t)d[7] << 24);
-    if (dmasel == 0x18)
-      a |= ((uint64_t)d[8] | ((uint64_t)d[9] << 8) | ((uint64_t)d[10] << 16) |
-            ((uint64_t)d[11] << 24)) << 32;
-    return a;
-  }
-  return adma_addr ? adma_addr : sysad;
-}
-
-void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
-                int size) {
+void misc_write(EmuState *state, uint64_t addr, int64_t value, int size) {
   uint32_t val = (uint32_t)value;
   // KFUSE_KEYADDR - sets the read cursor into the HDCP key block.
   if (addr == 0x7000FC88) {
@@ -2733,8 +2713,22 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
         return;
       }
 
-      // Set Command Complete for all commands
-      norintsts |= 0x0001;
+      norintsts |= 0x0001; // Command Complete
+      const auto client = base == SDMMC4_BASE ? DmaClient::Sdmmc4 : DmaClient::Sdmmc1;
+      // Tegra SDMA uses 0x58 directly. For short data responses also accept
+      // the standard SYSAD register when the guest only programmed that one.
+      SdmmcDma dma{state->dma, client, hostctl, adma_addr};
+      auto complete = [&](uint32_t error) {
+        if (error)
+          errintsts |= error;
+        else
+          norintsts |= 0x0002; // Transfer Complete
+      };
+      auto response = [&](const uint8_t *src, size_t length) {
+        if (!(hostctl & 0x10) && !adma_addr)
+          dma.address = sysad;
+        complete(dma.send(src, length));
+      };
 
       switch (cmd) {
       case 0:
@@ -2778,16 +2772,7 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
           for (unsigned i = 0; i < 4; ++i)
             ext_csd[212 + i] = uint8_t(sectors >> (8 * i));
 
-          uint64_t dma_addr = 0;
-          // Tegra's SDMMC uses register 0x58 as the SDMA system-address
-          // register (Hekate writes the destination buffer pointer directly
-          // there in sdmmc_driver.c::_sdmmc_dma_init). adma_addr in our state
-          // captures that write, so it IS the destination, not a descriptor
-          // pointer. Fall back to sysad (SDHCI standard 0x00) if 0x58 wasn't
-          // programmed.
-          dma_addr = sdmmc_dma_target(uc, hostctl, adma_addr, sysad);
-          if (dma_addr) uc_mem_write(uc, dma_addr, ext_csd, 512);
-          norintsts |= 0x0002; // TRANSFER_COMPLETE
+          response(ext_csd, 512);
         }
         break;
       case 1:
@@ -2886,10 +2871,7 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
         if (is_acmd) {
           uint8_t ss[64];
           sd_status(ss);
-          uint64_t dma_addr = sdmmc_dma_target(uc, hostctl, adma_addr, sysad);
-          if (dma_addr)
-            uc_mem_write(uc, dma_addr, ss, 64);
-          norintsts |= 0x0002;
+          response(ss, sizeof(ss));
         }
         rsp[0] = r1_base | (4 << 9); // TRAN state
         break;
@@ -2921,11 +2903,7 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
           // CMD6: SWITCH_FUNC (SD)
           uint8_t status[64];
           sd_switch_func(arg, status);
-
-          uint64_t dma_addr = sdmmc_dma_target(uc, hostctl, adma_addr, sysad);
-          if (dma_addr)
-            uc_mem_write(uc, dma_addr, status, 64);
-          norintsts |= 0x0002; // Transfer Complete
+          response(status, sizeof(status));
           rsp[0] = r1_base | (4 << 9);
         } else if (base == SDMMC4_BASE) {
           // CMD6: SWITCH (eMMC)
@@ -2965,13 +2943,7 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
           // 1-bit HS25 and hwtest flags "1-bit (dirty slot?)". Byte 2 bit 7,
           // SD_SPEC3: Physical Layer 3.0x, as a UHS-I card is.
           uint8_t scr[8] = {0x02, 0x35, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00};
-          // Tegra drives this small read over SDMA with the destination in
-          // register 0x58 (captured here as adma_addr), NOT the SDHCI-standard
-          // sysad (0x00), which Tegra leaves unused. Matches the EXT_CSD path.
-          uint64_t dma_addr = sdmmc_dma_target(uc, hostctl, adma_addr, sysad);
-          if (dma_addr)
-            uc_mem_write(uc, dma_addr, scr, 8);
-          norintsts |= 0x0002;
+          response(scr, sizeof(scr));
         } else {
           TRACE("[sdmmc] CMD51 without CMD55 on base 0x%llX\n",
                 (unsigned long long)base);
@@ -2992,19 +2964,16 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
         TRACE("[sdmmc] %s %s CMD%d: Sector = %u, Count = %u (part=%u)\n",
               base == SDMMC1_BASE ? "SD" : "eMMC", read ? "READ" : "WRITE",
               cmd, arg, count, base == SDMMC1_BASE ? 0 : state->emmc_partition);
-        uint32_t error = sdmmc_transfer(uc, image, arg, count, read, trnmod,
-                                        hostctl, adma_addr, sysad);
-        if (error)
-          errintsts |= error;
-        else
-          norintsts |= 0x0002; // Transfer Complete
+        if (!(trnmod & 1)) {
+          dma.hostctl = 0;
+          dma.address = sysad;
+        }
+        complete(dma.transfer(image, arg, count, read, trnmod));
         // R1: TRAN, READY_FOR_DATA. Data errors are reported by the host.
         rsp[0] = r1_base | (4 << 9) | (1u << 8);
         break;
       }
       }
-      norintsts |= 0x0001; // Command Complete
-
       // Reset ACMD flag if not CMD55
       if (cmd != 55) {
         if (base == SDMMC1_BASE)
@@ -4901,9 +4870,7 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
     mselect_write(state, address, val);
   } else if ((address >= SDMMC1_BASE && address < SDMMC1_BASE + 0x200) ||
              (address >= SDMMC4_BASE && address < SDMMC4_BASE + 0x200)) {
-    // DMA targets IRAM/DRAM, which every engine maps from the same host
-    // memory, so the BPMP engine can move the data for either master.
-    misc_write(state->uc, state, address, (int64_t)value, (int)size);
+    misc_write(state, address, (int64_t)value, (int)size);
   } else if (address >= 0x70006000 && address < 0x70006500) {
     uart_write(state, address, val);
   } else if (address >= VIC_BASE && address < VIC_BASE + VIC_SIZE) {
@@ -4947,6 +4914,8 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
     dsi_write(state, address, val);
   } else if (address >= PMC_BASE && address < PMC_BASE + PMC_SIZE) {
     pmc_write(state, address, val);
+  } else if (address >= MC_BASE && address < MC_BASE + MC_SIZE) {
+    state->dma.mc_write(uint32_t(address - MC_BASE), val);
   } else if (address >= FLOW_CTLR_BASE &&
              address < FLOW_CTLR_BASE + FLOW_CTLR_SIZE) {
     flow_write(state, address, val);
@@ -4973,7 +4942,7 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
              val, g_bus_master == BUS_CPU0 ? "CPU0" : "BPMP");
       fflush(stdout);
     }
-    misc_write(state->uc, state, address, (int64_t)val, (int)size);
+    misc_write(state, address, (int64_t)val, (int)size);
   }
 }
 
@@ -5202,6 +5171,7 @@ void mmio_soft_reset(EmuState *state, bool power_cycle) {
   usb_reset(state);
 
   mmio_regs.clear();
+  state->dma.reset();
   for (auto &u : uart_ports)
     u = UartPort();
   for (auto &fifo : state->uart_rx_fifo)

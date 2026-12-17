@@ -29,6 +29,9 @@ flowchart TB
     mmio --> stubs["<b>inline stubs</b><br/>GPIO, PMC, TSEC, KFUSE,<br/>PWM, CLK, TMR, FUSE, UART"]
     mmio --> pcie["<b>pcie</b><br/>AFI, root ports, CYW4356<br/>(CPU-complex master only)"]
     mmio --> usb["<b>usb</b><br/>USB2 + XUSB device controllers<br/>and the --usb-host PC"]
+    mmio -->|MC registers| dma["<b>dma_bus</b><br/>Tegra SMMU and checked IRAM / DRAM access"]
+    usb --> dma
+    sdmmc --> dma
 
     cfg -.->|writes atomics| state["<b>EmuState</b><br/>(emu_state.h)"]
     con -.->|RX inject / TX log| state
@@ -109,6 +112,50 @@ cache, replacing a `std::map` that was a measurable share of all MMIO time.
 
 ## Subsystems
 
+### Device DMA and the Tegra SMMU
+
+[`DmaBus`](t210/dma_bus.h) shares the physical IRAM and DRAM allocations
+with Unicorn. Device accesses and page table reads can only reach those
+allocations. CPU0 address translation, MMIO callbacks and the CPU scratch
+mapping at zero are independent. Reset clears the MC state and keeps the RAM
+bindings. Legacy USB2 uses physical DMA and can also keep queue heads in its
+own controller SRAM.
+
+Offsets below are relative to MC at `0x70019000`. Translation requires
+`SMMU_CONFIG` (0x010) bit 0, bit 31 of the client's ASID register and the
+direction bit for the [memory client](https://github.com/torvalds/linux/blob/master/drivers/memory/tegra/tegra210.c).
+Client ID *n* selects bit *n* modulo 32 at `0x228 + 4 * (n / 32)` for these clients.
+Read and write refer to the device's access to RAM.
+
+| Client | ASID register | Read ID | Write ID |
+|---|---|---|---|
+| AFI (PCIe) | 0x238 | 14 | 49 |
+| XUSB device | 0x28C | 76 | 77 |
+| SDMMC1 | 0xA94 | 96 | 100 |
+| SDMMC4 | 0xAA0 | 99 | 103 |
+
+The top two bits of a 34-bit device address select one of four 7-bit ASIDs
+in the client register. Program a directory via `PTB_ASID` (0x01C) and
+`PTB_DATA` (0x020). The [page walk](t210/dma_bus.cpp) uses bits 31–22 for
+the directory. A directory entry selects a 4 MiB section or, with bit 28
+set, a table of 4 KiB pages indexed by bits 21–12. Bits 31, 30 and 29
+grant read, write and nonsecure access at each level. The modeled devices
+issue nonsecure requests. Walks are uncached, so edits take effect immediately
+and TLB/PTC flush writes require no work. See the Tegra X1 TRM, chapter 18,
+and the [tegra_slopemu MC model](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/axi/mc/mc.c#L1932-L2044).
+
+The guest polls `MC_INTSTATUS` (0x000). Bit 10 signals an invalid translation
+with the failing device address. Bit 6 signals an unbacked physical address.
+`MC_ERR_STATUS` (0x008) and `MC_ERR_ADR` (0x00C) capture the first error
+until the guest writes one to its status bit. The mask is stored. MC interrupt
+delivery to the CPU is outside this model.
+
+`writev` resolves every span before copying. XUSB submits OUT data, the
+context cursor and the event together. If a mapping fails, the guest can
+repair it and retry the pending transfer. The AFI route has bus tests ready
+for a PCIe endpoint that initiates DMA. VIC and display still use their
+existing direct RAM views.
+
 ### SDMMC1 (SD) and SDMMC4 (eMMC)
 
 Implemented in `t210/sdmmc.cpp` plus inline handlers in `t210/mmio.cpp`. Enough
@@ -119,11 +166,12 @@ of the spec is modelled for the Hekate, Lockpick and TE init paths:
   CMD9 SEND_CSD, CMD13 SEND_STATUS, CMD16 SET_BLOCKLEN, CMD17 and CMD18
   READ_(MULTI_)BLOCK, CMD11 VOLTAGE_SWITCH, CMD19 / CMD21 SEND_TUNING_BLOCK,
   CMD55 APP_CMD.
-- ADMA2 (Advanced DMA 2) with 64-bit descriptors, multi-block reads chunked
-  into the host file IO via `pread`-style calls.
-- `--rawnand` opens the matching `rawnand.bin.NN` chunks and `fstat`s the first
-  one to derive the per-chunk size automatically. Typical dumps are 2 GB or
-  4 GB chunks.
+- SDMA and ADMA2 with 32-bit or 64-bit addresses. A command stages up to
+  65,535 sectors and checks the whole descriptor chain before changing the
+  guest buffer or media. A failed descriptor fetch raises ADMA error. A
+  rejected data buffer raises data timeout. Both leave transfer complete clear.
+- `BlockImage` handles separate partitions, combined eMMC images, split GPP
+  files with individually measured sizes and optional disposable write overlays.
 
 #### Gotchas
 
@@ -134,10 +182,9 @@ of the spec is modelled for the Hekate, Lockpick and TE init paths:
 - **CMD9 mmca_vsn.** Hekate left-shifts the CSD response by 8 (CRC strip), so
   bits 18..21 of `rsp[3]` need to encode 4. The handler hardcodes
   `rsp[3] = 0x16504000`.
-- **CMD8 EXT_CSD.** TE polls `TRANSFER_COMPLETE` until it sees DMA-delivered
-  data. The handler synthesises a 512-byte payload (REV=7, CARD_TYPE=0x57, fake
-  sec_cnt) and writes it via the configured ADMA2 descriptor before raising
-  the IRQ.
+- **CMD8 EXT_CSD.** The 512-byte response reports the GPP sector count.
+  EXT_CSD, SCR, SD status and switch status use the same checked DMA path as
+  block reads.
 
 #### Host controller registers and HS400
 

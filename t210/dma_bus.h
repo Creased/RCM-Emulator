@@ -1,0 +1,60 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <vector>
+
+enum class DmaClient { Usb2, Xusb, Sdmmc1, Sdmmc4, Afi, Count };
+
+struct DmaWrite {
+  uint64_t address;
+  const void *src;
+  size_t count;
+};
+
+// Device addresses are independent of both CPU address spaces. The emulator
+// thread owns this bus, its MC registers and the lifetime of the RAM mappings.
+class DmaBus {
+public:
+  void bind(uint8_t *iram, size_t iram_size, uint8_t *dram, size_t dram_size);
+  void reset();
+  bool mc_read(uint32_t offset, uint32_t &value) const;
+  bool mc_write(uint32_t offset, uint32_t value);
+
+  bool check(DmaClient client, uint64_t address, size_t count, bool write);
+  bool read(DmaClient client, uint64_t address, void *dst, size_t count);
+  bool write(DmaClient client, uint64_t address, const void *src, size_t count);
+  // Resolve the entire batch before committing any data or completion records.
+  bool writev(DmaClient client, const DmaWrite *writes, size_t count);
+  bool writev(DmaClient client, std::initializer_list<DmaWrite> writes) {
+    return writev(client, writes.begin(), writes.size());
+  }
+
+private:
+  struct Registers {
+    uint32_t status = 0, mask = 0, captured = 0, error = 0, error_address = 0;
+    uint32_t config = 0, asid = 0;
+    uint32_t ptb[128]{};
+    uint32_t client_asid[size_t(DmaClient::Count)]{};
+    uint32_t translate[5] = {0xF0E3C07E, 0x38660800, 0x04F37CD0, 0xCF0C30FF,
+                             0x000000FF};
+  } regs;
+  struct Window {
+    uint8_t *data = nullptr;
+    size_t size = 0;
+  } iram, dram;
+  struct Span {
+    uint8_t *ram;
+    const uint8_t *src;
+    size_t size;
+  };
+  Window physical(uint64_t address) const;
+  bool table_entry(uint32_t table, unsigned index, uint32_t &entry) const;
+  bool walk(uint32_t asids, uint64_t iova, bool write, uint64_t &address,
+            size_t &length, uint32_t &attrs) const;
+  bool resolve(DmaClient client, uint64_t address, size_t count, bool write,
+               std::vector<Span> *spans, const uint8_t *src);
+  bool fault(DmaClient client, uint64_t address, bool write, bool page_fault,
+             uint32_t attrs);
+};

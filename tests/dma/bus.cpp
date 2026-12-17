@@ -1,0 +1,320 @@
+// Standalone DMA tests with synthetic, physically addressed page tables.
+#include "t210/dma_bus.h"
+#include "t210/memory_map.h"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+#define CHECK(expr) do { if (!(expr)) { \
+  std::fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); \
+  std::exit(1); \
+} } while (0)
+
+constexpr uint32_t Status = 0, Error = 8, ErrorAddress = 12, Config = 0x10;
+constexpr uint32_t Asid = 0x1C, Ptb = 0x20, Translate = 0x228, XusbAsid = 0x28C;
+constexpr uint32_t PageFault = 1u << 10, DecodeError = 1u << 6;
+constexpr uint32_t Enable = 1u << 31, Table = 1u << 28;
+constexpr uint32_t Read = 1u << 31, Write = 1u << 30, Nonsecure = 1u << 29;
+constexpr uint32_t Full = Read | Write | Nonsecure;
+constexpr uint64_t Page = 4096, Section = 4 * 1024 * 1024;
+constexpr uint64_t Root = DRAM_BASE + Page, Leaf = DRAM_BASE + 2 * Page;
+constexpr uint64_t Va = DRAM_BASE + 0x101000;
+constexpr uint64_t A = DRAM_BASE + 0x501000, B = DRAM_BASE + 0x90A000;
+constexpr DmaClient Xusb = DmaClient::Xusb;
+constexpr std::array<uint8_t, 6> Data = {11, 22, 33, 44, 55, 66};
+
+uint32_t entry(uint64_t physical, uint32_t attr = Full) {
+  return uint32_t(physical >> 12) | attr;
+}
+
+uint64_t pde(uint64_t va, uint64_t root = Root) {
+  return root + 4 * ((va >> 22) & 1023);
+}
+
+uint64_t pte(uint64_t va) {
+  return Leaf + 4 * ((va >> 12) & 1023);
+}
+
+struct Fixture {
+  DmaBus dma;
+  std::array<uint8_t, 8192> iram{};
+  std::vector<uint8_t> dram;
+
+  Fixture() : dram(4 * Section) {
+    dma.bind(iram.data(), iram.size(), dram.data(), dram.size());
+    dma.reset();
+  }
+
+  uint8_t *at(uint64_t address) {
+    CHECK(address >= DRAM_BASE && address - DRAM_BASE < dram.size());
+    return dram.data() + (address - DRAM_BASE);
+  }
+
+  void put(uint64_t address, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i)
+      *at(address + i) = uint8_t(value >> (8 * i));
+  }
+
+  uint32_t reg(uint32_t off) {
+    uint32_t value = 0;
+    CHECK(dma.mc_read(off, value));
+    return value;
+  }
+
+  void set(uint32_t off, uint32_t value) {
+    CHECK(dma.mc_write(off, value));
+  }
+
+  void map(uint32_t root_attr = Full, uint32_t dir_attr = Full,
+           uint32_t page_attr = Full) {
+    set(Asid, 5);
+    set(Ptb, entry(Root, root_attr));
+    put(pde(Va), entry(Leaf, dir_attr | Table));
+    put(pte(Va), entry(A, page_attr));
+    set(XusbAsid, Enable | 5);
+    set(Config, 1);
+  }
+
+  uint8_t get(DmaClient client, uint64_t address) {
+    uint8_t byte = 0;
+    CHECK(dma.read(client, address, &byte, 1));
+    return byte;
+  }
+
+  void fault(uint64_t address, unsigned id, bool write, uint32_t flag = PageFault) {
+    CHECK((reg(Status) & (PageFault | DecodeError)) == flag);
+    uint32_t type = flag == PageFault ? 6 : 2;
+    uint32_t high = uint32_t(address >> 32) << 20;
+    CHECK((reg(Error) & 0x703100FFu) == ((type << 28) | high | (uint32_t(write) << 16) | id));
+    CHECK(reg(ErrorAddress) == uint32_t(address));
+  }
+};
+
+void physical_and_reset() {
+  Fixture f;
+  auto &d = f.dma;
+  CHECK(!f.reg(Config) && !f.reg(Status));
+  const auto last = IRAM_BASE + f.iram.size() - Data.size();
+  CHECK(d.write(Xusb, last, Data.data(), Data.size()));
+  CHECK(f.iram.back() == Data.back());
+  CHECK(!d.write(Xusb, last + 1, Data.data(), Data.size()));
+  CHECK(std::memcmp(&f.iram[f.iram.size() - Data.size()], Data.data(), Data.size()) == 0);
+  CHECK(!d.check(Xusb, MC_BASE, 4, false));
+  CHECK(!d.check(Xusb, DRAM_BASE + f.dram.size() - 1, 2, true));
+  CHECK(!d.check(Xusb, UINT64_MAX - 1, 4, true));
+  CHECK(!d.check(Xusb, Va, SIZE_MAX, false));
+  CHECK(!d.check(Xusb, Va + (1ULL << 32), 1, true));
+
+  f.map();
+  *f.at(Va) = 17;
+  *f.at(A) = 38;
+  CHECK(f.get(Xusb, Va) == 38 && f.get(DmaClient::Usb2, Va) == 17);
+  CHECK(!d.check(Xusb, Va + Page, 1, false));
+  d.reset();
+  CHECK(!f.reg(Config) && !f.reg(XusbAsid) && !f.reg(Status));
+  f.set(Asid, 5);
+  CHECK(!f.reg(Ptb));
+  CHECK(f.get(Xusb, Va) == 17 && f.get(Xusb, last) == Data.front());
+}
+
+void pages() {
+  Fixture f;
+  auto &d = f.dma;
+  f.map();
+  constexpr auto start = Va + Page - 2;
+  f.put(pte(Va + Page), entry(B));
+  CHECK(d.write(Xusb, start, Data.data(), Data.size()));
+  CHECK(!std::memcmp(f.at(A + Page - 2), Data.data(), 2));
+  CHECK(!std::memcmp(f.at(B), Data.data() + 2, 4));
+  CHECK(!*f.at(A + Page) && !*f.at(start) && !*f.at(Va + Page));
+  auto result = Data;
+  result.fill(0);
+  CHECK(d.read(Xusb, start, result.data(), result.size()) && result == Data);
+  f.put(pte(Va + Page), entry(A)); // Uncached walk sees the new mapping.
+  CHECK(f.get(Xusb, Va + Page) == 0);
+  CHECK(d.writev(Xusb, {{Va, Data.data(), 2}, {Va + Page + 2, Data.data() + 2, 4}}));
+  CHECK(!std::memcmp(f.at(A), Data.data(), Data.size()));
+
+  // The first write replaces the very PTE that maps the second write.
+  // A batch uses its original translations. The next request sees the edit.
+  f.put(pte(Va + Page), entry(Leaf));
+  uint32_t updated = entry(B);
+  CHECK(d.writev(Xusb, {{Va + Page + (pte(Va) - Leaf), &updated, 4},
+                        {Va + 8, Data.data(), Data.size()}}));
+  CHECK(!std::memcmp(f.at(A + 8), Data.data(), Data.size()));
+  CHECK(f.get(Xusb, Va + 8) == 0);
+}
+
+void faults_are_atomic() {
+  Fixture f;
+  auto &d = f.dma;
+  f.map();
+  constexpr auto start = Va + Page - 2;
+  f.put(pte(Va + Page), entry(B, Read | Nonsecure));
+  CHECK(!d.write(Xusb, start, Data.data(), Data.size()));
+  f.fault(Va + Page, 77, true);
+  CHECK((f.reg(Error) & (Full >> 4)) == ((Read | Nonsecure) >> 4));
+  CHECK(!*f.at(A + Page - 2) && !*f.at(B) && !*f.at(start) && !*f.at(Va + Page));
+  CHECK(!d.writev(Xusb, {{Va, Data.data(), 2}, {Va + Page + 12, Data.data() + 2, 4}}));
+  CHECK(!*f.at(A) && !*f.at(B + 12));
+  auto result = Data;
+  CHECK(!d.read(Xusb, Va + 2 * Page, result.data(), result.size()));
+  f.set(Status, ~PageFault);
+  f.fault(Va + Page, 77, true); // Later faults cannot replace the first.
+  f.set(Status, PageFault);
+  CHECK(!(f.reg(Status) & PageFault));
+  f.put(pte(Va + Page), entry(Va + Page, 0)); // PFN present, no access.
+  CHECK(!d.read(Xusb, start, result.data(), result.size()) && result == Data);
+  f.fault(Va + Page, 76, false);
+  f.set(Status, PageFault);
+  f.put(pde(Va), 0);
+  CHECK(!d.check(Xusb, Va + 17, 1, false));
+  f.fault(Va + 17, 76, false);
+  CHECK(!d.check(DmaClient::Usb2, MC_BASE, 4, false));
+  CHECK(f.reg(Status) == (PageFault | DecodeError));
+  CHECK(f.reg(ErrorAddress) == Va + 17);
+  f.set(Status, PageFault);
+  CHECK(!d.check(DmaClient::Usb2, MC_BASE + 4, 4, false));
+  f.fault(MC_BASE + 4, 29, false, DecodeError);
+}
+
+void permissions() {
+  Fixture f;
+  for (int level = 0; level < 3; ++level) {
+    for (uint32_t denied : {Read, Write, Nonsecure}) {
+      uint32_t attr[] = {Full, Full, Full};
+      attr[level] &= ~denied;
+      f.map(attr[0], attr[1], attr[2]);
+      CHECK(f.dma.check(Xusb, Va, 1, false) == (denied == Write));
+      CHECK(f.dma.check(Xusb, Va, 1, true) == (denied == Read));
+      f.fault(Va, denied == Write ? 77 : 76, denied == Write);
+      CHECK((f.reg(Error) & (Full >> 4)) == ((Full & ~denied) >> 4));
+      f.set(Status, PageFault);
+    }
+  }
+  // The common reserved field [27:22] makes either table entry invalid.
+  f.map();
+  f.put(pde(Va), entry(Leaf, Full | Table | (1u << 22)));
+  CHECK(!f.dma.check(Xusb, Va, 1, false));
+  f.fault(Va, 76, false);
+  f.set(Status, PageFault);
+  f.map();
+  f.put(pte(Va), entry(A, Full | (1u << 27)));
+  CHECK(!f.dma.check(Xusb, Va, 1, true));
+  f.fault(Va, 77, true);
+}
+
+void clients() {
+  constexpr struct { DmaClient client; uint32_t asid, read_id, write_id; } routes[] = {
+      {Xusb, XusbAsid, 76, 77}, {DmaClient::Afi, 0x238, 14, 49},
+      {DmaClient::Sdmmc1, 0xA94, 96, 100}, {DmaClient::Sdmmc4, 0xAA0, 99, 103}};
+  Fixture f;
+  f.map();
+  for (auto route : routes) {
+    const auto client = route.client;
+    *f.at(Va) = 13;
+    *f.at(A) = 27;
+    f.set(route.asid, 5);
+    CHECK(f.get(client, Va) == 13);
+    f.set(route.asid, Enable | 5);
+    f.set(Config, 0);
+    CHECK(f.get(client, Va) == 13);
+    f.set(Config, 1);
+    CHECK(f.get(client, Va) == 27);
+    for (bool write : {false, true}) {
+      const auto id = write ? route.write_id : route.read_id;
+      CHECK(!f.dma.check(client, Va + Page, 1, write));
+      f.fault(Va + Page, id, write);
+      f.set(Status, PageFault);
+      const auto off = Translate + 4 * (id / 32);
+      const auto prior = f.reg(off);
+      f.set(off, prior & ~(1u << (id % 32)));
+      CHECK(f.dma.check(client, Va + Page, 1, write));
+      CHECK(!f.dma.check(client, Va + Page, 1, !write));
+      f.set(Status, PageFault);
+      f.set(off, prior);
+    }
+  }
+}
+
+void sections_and_asids() {
+  Fixture f;
+  constexpr uint64_t other = Root + 3 * Page, span = 1ULL << 32;
+  constexpr uint64_t upper = DRAM_BASE + 3 * Section;
+  constexpr uint64_t lower = DRAM_BASE + Section;
+  f.map();
+  f.set(Asid, 127);
+  CHECK(!f.reg(Ptb));
+  f.set(Ptb, entry(other));
+  f.set(Asid, 6);
+  f.set(Ptb, entry(other + Page));
+  f.set(Asid, 7);
+  f.set(Ptb, entry(other + 2 * Page));
+  f.set(Asid, 5);
+  CHECK(f.reg(Ptb) == entry(Root));
+  f.set(XusbAsid, Enable | 0x07067F05u);
+  f.put(pde(span - 1), entry(upper));
+  f.put(pde(0, other), entry(lower));
+  // Crossing 4 GiB changes both the directory index and the client ASID.
+  CHECK(f.dma.write(Xusb, span - 2, Data.data(), Data.size()));
+  CHECK(!std::memcmp(f.at(upper + Section - 2), Data.data(), 2));
+  CHECK(!std::memcmp(f.at(lower), Data.data() + 2, 4));
+  f.put(pde(0, other + Page), entry(upper));
+  f.put(pde(0, other + 2 * Page), entry(lower + Section));
+  *f.at(upper) = 77;
+  *f.at(lower + Section) = 88;
+  CHECK(f.get(Xusb, 2 * span) == 77 && f.get(Xusb, 3 * span) == 88);
+  f.set(0x238, Enable | 127);
+  CHECK(f.get(DmaClient::Afi, 0) == Data[2] && f.get(Xusb, 2 * span) == 77);
+  CHECK(!f.dma.check(Xusb, 3 * span + Va, 1, false));
+  f.fault(3 * span + Va, 76, false);
+  f.set(Status, PageFault);
+  CHECK(!f.dma.check(Xusb, 4 * span + Va, 1, true));
+  f.put(pde(Va), entry(lower, Read | Nonsecure));
+  CHECK(f.dma.check(Xusb, Va, Page + 1, false));
+  CHECK(!f.dma.check(Xusb, Va, Page + 1, true));
+}
+
+void high_physical_addresses() {
+  Fixture f;
+  constexpr uint64_t high = 1ULL << 33;
+  // Every address would have valid backing if its high bits were lost.
+  f.map();
+  f.set(Ptb, entry(high | Root));
+  CHECK(!f.dma.check(Xusb, Va, 1, false));
+  f.fault(Va, 76, false);
+  f.set(Status, PageFault);
+  f.set(Ptb, entry(Root));
+  f.put(pde(Va), entry(high | Leaf, Full | Table));
+  CHECK(!f.dma.check(Xusb, Va, 1, false));
+  f.fault(Va, 76, false);
+  f.set(Status, PageFault);
+
+  // A valid translation to unbacked RAM instead records the physical byte.
+  f.put(pde(Va), entry(Leaf, Full | Table));
+  f.put(pte(Va), entry(high | A));
+  CHECK(!f.dma.write(Xusb, Va + 37, Data.data(), Data.size()));
+  f.fault((high | A) + 37, 77, true, DecodeError);
+  CHECK(!*f.at(A + 37) && !*f.at(Va + 37));
+  f.set(Status, DecodeError);
+  CHECK(!f.reg(Status));
+  f.put(pde(Va), entry(high | DRAM_BASE));
+  CHECK(!f.dma.check(Xusb, Va, 1, false));
+  f.fault(high | Va, 76, false, DecodeError);
+}
+} // namespace
+
+int main() {
+  physical_and_reset();
+  pages();
+  faults_are_atomic();
+  permissions();
+  clients();
+  sections_and_asids();
+  high_physical_addresses();
+  std::puts("dma bus: PASS");
+}

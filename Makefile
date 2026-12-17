@@ -74,7 +74,7 @@ WIN_CXXFLAGS = -Wall -g -O2 -std=c++17 -MMD -MP -I. -I$(IMGUI_DIR)              
 WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -limm32 -lole32 -loleaut32 -lversion -lsetupapi -lcfgmgr32            -lcomdlg32 -lgdi32 -lrpcrt4 -lws2_32 -luuid -lshell32 -ladvapi32 -luser32
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
-.PHONY: all clean windows test test-display test-storage test-bpmp
+.PHONY: all clean windows test test-display test-storage test-bpmp test-dma
 
 all: $(OUTPUT)
 
@@ -144,8 +144,15 @@ tests/se/payload.bin: tests/se/payload.c tests/se/vectors.h tests/se/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -T tests/se/link.ld -o tests/se/payload.elf $<
 	$(TEST_OBJCOPY) -O binary tests/se/payload.elf $@
 
-USB_PAYLOADS = tests/usb/payload_1.bin tests/usb/payload_2.bin tests/usb/payload_3.bin \
-               tests/usb/payload_4.bin tests/usb/payload_5.bin
+tests/dma/bus: tests/dma/bus.cpp t210/dma_bus.o t210/dma_bus.h t210/memory_map.h
+	$(CXX) $(CXXFLAGS) -o $@ $< t210/dma_bus.o
+
+tests/dma/sdmmc.bin: tests/dma/sdmmc.c tests/ccplex/link.ld
+	$(TEST_CC) $(TEST_CFLAGS) -T tests/ccplex/link.ld -o $(@:.bin=.elf) $<
+	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
+
+USB_SCENARIOS = 1 2 3 4 5 6 7 8 9 10
+USB_PAYLOADS = $(USB_SCENARIOS:%=tests/usb/payload_%.bin)
 
 tests/usb/payload_%.bin: tests/usb/payload.c tests/usb/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -DSCENARIO=$* -T tests/usb/link.ld -o tests/usb/payload_$*.elf $<
@@ -184,12 +191,16 @@ test-bpmp: $(OUTPUT) tests/bpmp/events $(BPMP_PAYLOADS)
 	./tests/bpmp/events
 	sh tests/bpmp/run.sh ./$(OUTPUT) tests/bpmp
 
-test: test-display test-storage test-bpmp tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) tests/joycon/payload.bin tests/joycon/transport
+test-dma: $(OUTPUT) tests/dma/bus tests/dma/sdmmc.bin $(USB_PAYLOADS)
+	./tests/dma/bus
+	sh tests/dma/run.sh ./$(OUTPUT) tests/dma
+	sh tests/usb/run.sh ./$(OUTPUT) tests/usb
+
+test: test-display test-storage test-bpmp test-dma tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
 	sh tests/se/run.sh ./$(OUTPUT) tests/se/payload.bin
-	sh tests/usb/run.sh ./$(OUTPUT) tests/usb
 	./tests/joycon/transport
 	sh tests/joycon/run.sh ./$(OUTPUT) tests/joycon/payload.bin
 
@@ -201,6 +212,7 @@ clean:
 	      tests/joycon/transport tests/joycon/transport.d \
 	      tests/storage/payload.elf tests/storage/payload.bin tests/storage/out.log \
 	      tests/storage/block_image tests/storage/block_image.d \
+	      tests/dma/bus tests/dma/bus.d tests/dma/sdmmc.elf tests/dma/sdmmc.bin tests/dma/out.log \
 	      $(BPMP_PAYLOADS) $(BPMP_PAYLOADS:.bin=.elf) tests/bpmp/events tests/bpmp/events.d tests/bpmp/out.log \
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \
 	      tests/usb/payload_*.elf tests/usb/payload_*.bin tests/usb/out_*.log \

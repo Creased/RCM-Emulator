@@ -100,6 +100,6 @@ uint32_t fuse_read(EmuState *state, uint64_t addr);
 void     fuse_write(EmuState *state, uint64_t addr, uint32_t val);
 
 uint32_t misc_read(EmuState *state, uint64_t addr);
-void     misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value, int size);
+void     misc_write(EmuState *state, uint64_t addr, int64_t value, int size);
 
 #endif // T210_MMIO_H

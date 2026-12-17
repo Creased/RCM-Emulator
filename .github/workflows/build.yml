@@ -77,6 +77,7 @@ jobs:
             tests/joycon/out.log
             tests/storage/out.log
             tests/bpmp/out.log
+            tests/dma/out.log
             tests/se/out.log
             tests/usb/out_*.log
             tests/hwtest/out.log

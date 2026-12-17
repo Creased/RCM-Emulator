@@ -15,6 +15,11 @@
  *   4  scenario 1 with the disk write-protected
  *   5  scenario 1 backed by the disposable SDMMC1 image from run.sh,
  *      with guest writes in both ranges the host compares
+ *   6  scenario 2 with 34-bit XUSB addresses and scattered bulk buffers
+ *   7  as 6, but the second page of the first command is read-only
+ *   8  as 6, but that page is absent
+ *   9  enable the same SMMU domain, then disable translation before XUSB
+ *  10  deny the first CBW's event write, repair the mapping and retry
  *
  * Either way the gadget answers the standard requests and GET_MAX_LUN, then
  * the Bulk-Only Transport: INQUIRY, TEST UNIT READY, REQUEST SENSE, READ
@@ -200,7 +205,7 @@ static const u8 inquiry[36] = {
  *   stop()                detach
  */
 
-#if SCENARIO != 2
+#if SCENARIO != 2 && SCENARIO < 6
 /* ---- USB2 controller USB1 (bdk usbd.c) ---- */
 
 #define USB     0x7D000000u
@@ -352,6 +357,84 @@ static int bus_reset_seen(void) {
 #define SEG1  (XMEM + 0x100)
 #define CTX   (XMEM + 0x500) /* four 64-byte endpoint contexts */
 
+#define TRANSLATED ((SCENARIO >= 6 && SCENARIO <= 8) || SCENARIO == 10)
+#define DMA_FAULT  (SCENARIO == 7 || SCENARIO == 8 || SCENARIO == 10)
+#define IOVA 0xC1000000u
+#define IOVA_HI (SCENARIO == 6 ? 3u : 0u)
+#define EVENT_PAGE 11
+#define IOVA_PAGES (SCENARIO == 10 ? EVENT_PAGE + 1 : 11)
+
+/* BPMP accesses the physical addresses. XUSB sees the event segments,
+ * descriptors and contexts in page 0, and the control data in page 1. */
+static u32 device_addr(u32 phys) {
+    if (!TRANSLATED)
+        return phys;
+    /* A second mapping of just the event ring lets us deny its writes
+     * while keeping the descriptor, data and context mappings writable. */
+    if (SCENARIO == 10 && phys - XMEM < 0x200)
+        return IOVA + EVENT_PAGE * 4096 + (phys - XMEM);
+    return IOVA + (phys == EP0BUF ? 0x1000 : phys - XMEM);
+}
+
+#if SCENARIO >= 6
+#define MC(off) REG(0x70019000u + (off))
+#define SMMU_FAULT (1u << 10)
+#define DIR 0xC0400000u
+#define PT  0xC0401000u
+#define PTE(i) REG(PT + 4 * (i))
+#define RW 0xE0000000u
+#define DATA 0xC0200000u
+#define BULK_IOVA (IOVA + 0x2FF0)
+
+/* Start 16 bytes before a page boundary. Even the 31-byte CBW spans
+ * two physical pages. A 32 KiB data stage uses all nine. */
+static inline u32 bulk_phys(u32 i) {
+    u32 offset = 0xFF0 + i;
+    return DATA + (offset >> 12) * 0x2000 + (offset & 0xFFF);
+}
+
+static void check_identity(void) {
+    for (u32 i = 0; i < IOVA_PAGES * 4096; i += 4)
+        if (REG(IOVA + i) != 0xA5A5A5A5u)
+            finish("usb test: FAIL identity DMA write\n");
+}
+
+static void smmu_flush(void) {
+    MC(0x034) = 0; /* PTC flush */
+    MC(0x030) = 0; /* TLB flush */
+}
+
+static void smmu_init(void) {
+    for (u32 i = 0; i < IOVA_PAGES * 4096; i += 4)
+        REG(IOVA + i) = 0xA5A5A5A5u;
+    zero(DIR, 4096);
+    zero(PT, 4096);
+    REG(DIR + 4 * (IOVA >> 22)) = RW | (1u << 28) | (PT >> 12);
+    PTE(0) = RW | (XMEM >> 12);
+    PTE(1) = RW | (EP0BUF >> 12);
+    for (u32 i = 0; i < 9; ++i)
+        PTE(2 + i) = RW | ((DATA + i * 0x2000) >> 12);
+    if (SCENARIO == 7)
+        PTE(3) &= ~(1u << 30);
+    if (SCENARIO == 8)
+        PTE(3) = 0;
+    if (SCENARIO == 10)
+        PTE(EVENT_PAGE) = PTE(0);
+    MC(0x01C) = 5;                            /* PTB ASID */
+    MC(0x020) = RW | (DIR >> 12);
+    /* Only the selected 4 GiB slice has a valid ASID. In scenario 6 a
+     * truncated descriptor, buffer or event pointer must fault. */
+    MC(0x28C) = (1u << 31) | (5u << (8 * IOVA_HI));
+    MC(0x230) |= (1u << 12) | (1u << 13);     /* XUSB reads and writes */
+    smmu_flush();
+    MC(0x010) = 1;
+    if (!(MC(0x010) & 1))
+        finish("usb test: FAIL SMMU enable\n");
+    if (SCENARIO == 9)
+        MC(0x010) = 0;
+}
+#endif
+
 struct ring { u32 base, idx, pcs; };
 static struct ring rings[4]; /* by context index: 0 control, 2 OUT, 3 IN */
 static u32 evt_deq, ccs, seq;
@@ -362,20 +445,67 @@ static void ring_init(u32 dci, u32 base) {
     r->idx = 0;
     r->pcs = 1;
     zero(base, 16 * 16);
-    REG(base + 15 * 16) = base;                 /* Link TRB back to the start */
+    REG(base + 15 * 16) = device_addr(base);    /* Link TRB back to the start */
+    REG(base + 15 * 16 + 4) = IOVA_HI;
     REG(base + 15 * 16 + 12) = 6u << 10 | 2;    /* type LINK, toggle cycle */
     u32 ctx = CTX + 64 * dci;
     zero(ctx, 64);
     REG(ctx) = 1;                               /* EP_RUNNING */
     REG(ctx + 4) = (dci ? 512u : 64u) << 16;    /* max packet size */
-    REG(ctx + 8) = base | 1;                    /* dequeue pointer, DCS */
+    REG(ctx + 8) = device_addr(base) | 1;       /* dequeue pointer, DCS */
+    REG(ctx + 12) = IOVA_HI;
 }
+
+#if DMA_FAULT
+/* The first CBW is an OUT transfer, i.e. a device write. Snapshot the
+ * submitted TRB, endpoint contexts and event rings before ringing DB. */
+static void faulting_cbw(void) {
+    u32 before = crc32(XMEM, 0x600);
+    u32 denied = IOVA + 0x3000;
+    if (SCENARIO == 10) {
+        denied = device_addr(evt_deq);
+        PTE(EVENT_PAGE) &= ~(1u << 30);
+        smmu_flush();
+    }
+    u32 start = REG(TIMERUS);
+    X(X_DB) = 2 << 8;
+    while (!(MC(0) & SMMU_FAULT)) {
+        (void)X(X_ST);
+        if ((REG(evt_deq + 12) & 1) == ccs || REG(TIMERUS) - start > 500000)
+            finish("usb test: FAIL expected SMMU fault before completion\n");
+    }
+    if ((MC(8) & 0x700100FFu) != 0x6001004Du || MC(12) != denied)
+        finish("usb test: FAIL wrong XUSB write fault\n");
+    if (SCENARIO == 10 && (X(X_EREP) != (denied | ccs) || X(X_ERDP) != denied ||
+                           (X(X_ST) & (1u << 4))))
+        finish("usb test: FAIL event cursor or interrupt changed\n");
+    if (crc32(XMEM, 0x600) != before || (REG(evt_deq + 12) & 1) == ccs)
+        finish("usb test: FAIL failed transfer advanced the ring\n");
+    for (u32 i = 0; i < 512; ++i)
+        if (B(bulk_phys(i)) != 0xCC)
+            finish("usb test: FAIL partial CBW write\n");
+    check_identity();
+    if (SCENARIO == 10) {
+        PTE(EVENT_PAGE) |= 1u << 30;
+        smmu_flush();
+    }
+    MC(0) = SMMU_FAULT;
+    if (MC(0) & SMMU_FAULT)
+        finish("usb test: FAIL SMMU fault acknowledge\n");
+    if (SCENARIO == 10) {
+        puts_("usb test: event page restored, retrying CBW\n");
+        return; /* Ring the same doorbell without submitting another TRB. */
+    }
+    finish(SCENARIO == 7 ? "usb test: read-only page blocked CBW, no writes or event\n"
+                         : "usb test: absent page blocked CBW, no writes or event\n");
+}
+#endif
 
 static void queue(u32 dci, u32 w0, u32 w2, u32 w3) {
     struct ring *r = &rings[dci];
     u32 t = r->base + r->idx * 16;
     REG(t) = w0;
-    REG(t + 4) = 0;
+    REG(t + 4) = w0 ? IOVA_HI : 0;
     REG(t + 8) = w2;
     REG(t + 12) = w3 | r->pcs;
     if (++r->idx == 15) {
@@ -383,21 +513,36 @@ static void queue(u32 dci, u32 w0, u32 w2, u32 w3) {
         r->idx = 0;
         r->pcs ^= 1;
     }
+#if DMA_FAULT
+    static int injected;
+    if (dci == 2 && !injected) {
+        injected = 1;
+        faulting_cbw();
+    }
+#endif
     X(X_DB) = dci << 8 | (dci ? 0 : seq << 16);
 }
 
 static void init(void) {
+#if SCENARIO >= 6
+    smmu_init();
+#endif
     zero(XMEM, 0x600);
-    X(X_ERST0) = SEG0;
-    X(X_ERST1) = SEG1;
+    X(X_ERST0) = device_addr(SEG0);
+    X(X_ERST1) = device_addr(SEG1);
     X(X_ERSTSZ) = 16u << 16 | 16;
-    X(X_EREP) = SEG0 | 1;
-    X(X_ERDP) = SEG0;
+    X(X_EREP) = device_addr(SEG0) | 1;
+    X(X_ERDP) = device_addr(SEG0);
+    if (IOVA_HI) {
+        X(X_ERST0 + 4) = X(X_ERST1 + 4) = IOVA_HI;
+        X(X_EREP + 4) = X(X_ERDP + 4) = IOVA_HI;
+        X(X_ECP + 4) = IOVA_HI;
+    }
     evt_deq = SEG0;
     ccs = 1;
     ring_init(0, XMEM + 0x200);
     X(X_CTRL) |= 1u << 4 | 1u << 1;             /* IE, LSE */
-    X(X_ECP) = CTX;
+    X(X_ECP) = device_addr(CTX);
     X(X_IMOD) = 0;
     X(X_PORTSC) = (X(X_PORTSC) & ~(0xFu << 5)) | 1u << 16 | 5u << 5; /* RxDetect */
     X(X_CTRL) |= 1u << 31;                      /* ENABLE */
@@ -417,7 +562,7 @@ static int next_event(u32 *ev) {
         ccs ^= 1;
     } else
         evt_deq += 16;
-    X(X_ERDP) = evt_deq;
+    X(X_ERDP) = device_addr(evt_deq);
     X(X_ST) = 1u << 4;                          /* IP, write 1 to clear */
     return 1;
 }
@@ -438,8 +583,17 @@ static int wait_xfer(u32 dci) {
         u32 type = ev[3] >> 10 & 0x3F;
         if (type == 34)
             port_change();
-        else if (type == 32 && (ev[3] >> 16 & 0x1F) == dci)
+        else if (type == 32 && (ev[3] >> 16 & 0x1F) == dci) {
+#if TRANSLATED
+            struct ring *r = &rings[dci];
+            u32 trb = device_addr(r->base) + 16 * (r->idx ? r->idx - 1 : 14);
+            if (ev[0] != trb || ev[1] != IOVA_HI ||
+                (REG(CTX + 64 * dci + 8) & ~15u) != trb + 16 ||
+                REG(CTX + 64 * dci + 12) != IOVA_HI || X(X_EREP + 4) != IOVA_HI)
+                finish("usb test: FAIL translated TRB or context pointer\n");
+#endif
             return (int)(ev[2] & 0xFFFFFF);
+        }
     }
 }
 
@@ -463,7 +617,7 @@ static int poll_setup(u8 *pkt) {
 }
 
 static void ep0_in(u32 len) {
-    queue(0, EP0BUF, len, 3u << 10 | 1u << 16 | 1u << 5); /* Data IN, IOC */
+    queue(0, device_addr(EP0BUF), len, 3u << 10 | 1u << 16 | 1u << 5); /* Data IN, IOC */
     wait_xfer(0);
     queue(0, 0, 0, 4u << 10 | 1u << 5);                   /* Status OUT */
     wait_xfer(0);
@@ -490,8 +644,23 @@ static void configure(void) {
 
 static int bulk(int in, u32 buf, u32 len) {
     u32 dci = in ? 3 : 2;
-    queue(dci, buf, len, 1u << 10 | 1u << 5 | 1u << 2); /* Normal, IOC, ISP */
+    u32 dma = buf;
+#if TRANSLATED
+    if (len > 32768)
+        finish("usb test: FAIL oversized scatter buffer\n");
+    dma = BULK_IOVA;
+    for (u32 i = 0; i < len; ++i)
+        B(bulk_phys(i)) = in ? B(buf + i) : 0xCC;
+#endif
+    queue(dci, dma, len, 1u << 10 | 1u << 5 | 1u << 2); /* Normal, IOC, ISP */
     int left = wait_xfer(dci);
+#if TRANSLATED
+    if (left < 0 || (u32)left > len)
+        finish("usb test: FAIL translated transfer length\n");
+    if (!in)
+        for (u32 i = 0; i < len - (u32)left; ++i)
+            B(buf + i) = B(bulk_phys(i));
+#endif
     return left < 0 ? -1 : (int)(len - left);
 }
 
@@ -710,6 +879,13 @@ void _start(void) {
     puts_("usb test: hid reports sent\n");
 #else
     bot();
+#if SCENARIO >= 6
+    check_identity();
+    if ((MC(0) & SMMU_FAULT) || (MC(0x010) & 1) != TRANSLATED)
+        finish("usb test: FAIL unexpected SMMU state\n");
+    puts_(TRANSLATED ? "usb test: scattered XUSB DMA, identity untouched\n"
+                     : "usb test: SMMU disabled, identity DMA restored\n");
+#endif
     puts_("usb test: ejected; disk crc32 ");
     puthex(crc32(DISK, DISK_LBAS * 512));
     putc_('\n');

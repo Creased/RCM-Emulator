@@ -20,6 +20,7 @@
 #include "t210/bpmp_events.h"
 #include "t210/dc_color.h"
 #include "t210/dc_timing.h"
+#include "t210/dma_bus.h"
 #include "t210/joycon_rail.h"
 
 // Bluetooth radio behaviour, selected by `[bluetooth] radio=` in rcm_emu.ini
@@ -359,6 +360,7 @@ struct EmuState {
     uint8_t *dram_low_ptr = nullptr; // owner: base of the whole DRAM window
     uint8_t *iram_ptr = nullptr;
     uint8_t *fb_ptr   = nullptr;
+    DmaBus dma;
 
     // SDMMC1 State
     uint32_t sdmmc_arg = 0;

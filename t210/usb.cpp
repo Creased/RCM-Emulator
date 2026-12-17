@@ -51,8 +51,6 @@
 #include <string>
 #include <vector>
 
-#include <unicorn/unicorn.h>
-
 #include "../emu_state.h"
 #include "memory_map.h"
 #include "nbd.h"
@@ -68,9 +66,9 @@ constexpr int XFER_STALL = -2; // endpoint halted
 struct UsbDc {
   virtual ~UsbDc() = default;
   virtual bool attached() = 0;                 // pull-up on, controller running
-  virtual void bus_reset() = 0;                // reset, then high speed
+  virtual bool bus_reset() = 0;                // false while event DMA fails
   virtual bool reset_taken() = 0;              // the device handled the reset
-  virtual void setup(const uint8_t pkt[8]) = 0;
+  virtual bool setup(const uint8_t pkt[8]) = 0; // false if the packet did not land
   virtual bool setup_taken() = 0;              // the device read the SETUP
   // Data from IN endpoint `ep` into buf, at most max bytes. *short_pkt: the
   // device sent less than max, which ends a data stage.
@@ -100,16 +98,6 @@ bool trace_on() {
 
 uint64_t now_us() { return g_state ? g_state->emu_usec : 0; }
 
-bool mem_read(uint64_t addr, void *buf, size_t n) {
-  return g_state && g_state->uc &&
-         uc_mem_read(g_state->uc, addr, buf, n) == UC_ERR_OK;
-}
-
-bool mem_write(uint64_t addr, const void *buf, size_t n) {
-  return g_state && g_state->uc &&
-         uc_mem_write(g_state->uc, addr, buf, n) == UC_ERR_OK;
-}
-
 // ---- The host ---------------------------------------------------------------
 
 constexpr uint64_t kDebounceUs = 100000; // USB 2.0 7.1.7.3: attach debounce
@@ -135,7 +123,7 @@ struct Endpoint {
 
 // One control transfer: SETUP, an optional data stage, the status stage.
 struct Control {
-  enum Stage { SETUP, DATA, STATUS, DONE } stage = DONE;
+  enum Stage { SEND_SETUP, SETUP, DATA, STATUS, DONE } stage = DONE;
   uint8_t pkt[8] = {};
   bool dir_in = false;
   uint16_t len = 0;
@@ -297,9 +285,8 @@ private:
     ctl_.dir_in = bm & 0x80;
     ctl_.len = len;
     ctl_.data = ctl_.dir_in ? std::vector<uint8_t>(len) : out;
-    ctl_.stage = Control::SETUP;
+    ctl_.stage = Control::SEND_SETUP;
     deadline_ = now_us() + kTimeoutUs;
-    dc_->setup(ctl_.pkt);
   }
 
   // True once the transfer is over (done or stalled); false while waiting.
@@ -307,6 +294,11 @@ private:
     Control &c = ctl_;
     for (;;) {
       switch (c.stage) {
+      case Control::SEND_SETUP:
+        if (!dc_->setup(c.pkt))
+          return false;
+        c.stage = Control::SETUP;
+        break;
       case Control::SETUP:
         if (!dc_->setup_taken())
           return false;
@@ -614,7 +606,11 @@ private:
     case Step::Debounce:
       if (now_us() < wait_until_)
         return;
-      dc_->bus_reset();
+      if (!dc_->bus_reset()) {
+        if (now_us() > wait_until_ + kTimeoutUs)
+          fail("could not deliver bus reset");
+        return;
+      }
       deadline_ = now_us() + kTimeoutUs;
       go(Step::WaitReset);
       return;
@@ -1229,8 +1225,8 @@ constexpr uint32_t R_EPCTRL0       = 0x21C;
 constexpr uint32_t R_SUSP_CTRL     = 0x400;
 
 constexpr uint32_t USBCMD_RUN = 1u << 0, USBCMD_RESET = 1u << 1;
-constexpr uint32_t USBSTS_UI = 1u << 0, USBSTS_PCI = 1u << 2,
-                   USBSTS_URI = 1u << 6;
+constexpr uint32_t USBSTS_UI = 1u << 0, USBSTS_UEI = 1u << 1,
+                   USBSTS_PCI = 1u << 2, USBSTS_URI = 1u << 6;
 constexpr uint32_t PORTSC_CCS = 1u << 0, PORTSC_PE = 1u << 2,
                    PORTSC_HSP = 1u << 9;
 constexpr uint32_t DEVLC_PHCD = 1u << 22, DEVLC_PSPD_HS = 2u << 25;
@@ -1324,21 +1320,26 @@ public:
            phy_valid() && !(reg(R_HOSTPC1_DEVLC) & DEVLC_PHCD);
   }
 
-  void bus_reset() override {
+  bool bus_reset() override {
     connected_ = true;
     reg(R_USBSTS) |= USBSTS_URI | USBSTS_PCI;
+    return true;
   }
 
   bool reset_taken() override { return !(reg(R_USBSTS) & USBSTS_URI); }
 
-  void setup(const uint8_t pkt[8]) override {
+  bool setup(const uint8_t pkt[8]) override {
+    if (!qh_write(qh_addr(0) + 0x28, pkt, 8)) {
+      reg(R_USBSTS) |= USBSTS_UEI;
+      return false;
+    }
     // A SETUP clears a stalled endpoint 0 and whatever was primed on it.
     reg(R_EPCTRL0) &= ~(EPCTRL_RX_STALL | EPCTRL_TX_STALL);
     reg(R_STATUS) &= ~(1u | 1u << 16);
-    uint64_t qh = qh_addr(0);
-    qh_write(qh + 0x28, pkt, 8);
+    reg(R_PRIME) &= ~(1u | 1u << 16);
     reg(R_SETUPSTAT) |= 1;
     reg(R_USBSTS) |= USBSTS_UI;
+    return true;
   }
 
   bool setup_taken() override { return !(reg(R_SETUPSTAT) & 1); }
@@ -1347,18 +1348,16 @@ public:
     uint32_t bit = 1u << (16 + ep);
     if (reg(R_EPCTRL0 + ep * 4) & EPCTRL_TX_STALL)
       return XFER_STALL;
-    if (!(reg(R_STATUS) & bit))
+    if (!(reg(R_STATUS) & bit) || (reg(R_PRIME) & bit))
       return XFER_NAK;
-    int moved = transfer(2 * ep + 1, buf, max, true);
-    *short_pkt = moved < max && ends_transfer(2 * ep + 1, moved);
-    return moved;
+    return transfer(2 * ep + 1, buf, max, true, short_pkt);
   }
 
   int out(int ep, const uint8_t *buf, int len) override {
     uint32_t bit = 1u << ep;
     if (reg(R_EPCTRL0 + ep * 4) & EPCTRL_RX_STALL)
       return XFER_STALL;
-    if (!(reg(R_STATUS) & bit))
+    if (!(reg(R_STATUS) & bit) || (reg(R_PRIME) & bit))
       return XFER_NAK;
     return transfer(2 * ep, const_cast<uint8_t *>(buf), len, false);
   }
@@ -1385,8 +1384,7 @@ private:
   // of packets unless the queue head disables it (ZLT, as bdk does on every
   // endpoint). Otherwise the host goes on to the device's next transfer:
   // bdk sends a 64 KiB READ(10) as two 32 KiB ones.
-  bool ends_transfer(int index, int n) {
-    uint32_t caps = qh_read32(qh_addr(index));
+  bool ends_transfer(uint32_t caps, int n) {
     uint32_t mps = (caps >> QH_MAX_PKT_SHIFT) & 0x7FF;
     return n == 0 || !mps || n % mps || !(caps & QH_ZLT_DISABLE);
   }
@@ -1395,50 +1393,49 @@ private:
   // controller's own memory, but DRAM works the same way.
   uint64_t qh_addr(int index) { return (uint64_t)reg(R_EPLISTADDR) + index * 64; }
 
-  bool in_controller(uint64_t a) {
-    return a >= USB_OTG_BASE && a + 4 <= USB_OTG_BASE + kSize;
+  bool in_controller(uint64_t a, size_t n) {
+    return a >= USB_OTG_BASE + 0x1000 && a + n <= USB_OTG_BASE + kSize;
   }
 
-  uint32_t qh_read32(uint64_t a) {
-    if (in_controller(a))
-      return reg((uint32_t)(a - USB_OTG_BASE));
-    uint32_t v = 0;
-    mem_read(a, &v, 4);
-    return v;
+  bool qh_read(uint64_t a, void *p, size_t n) {
+    if (!in_controller(a, n))
+      return g_state->dma.read(DmaClient::Usb2, a, p, n);
+    memcpy(p, reinterpret_cast<uint8_t *>(regs_) + (a - USB_OTG_BASE), n);
+    return true;
   }
 
-  void qh_write32(uint64_t a, uint32_t v) {
-    if (in_controller(a))
-      reg((uint32_t)(a - USB_OTG_BASE)) = v;
-    else
-      mem_write(a, &v, 4);
+  bool qh_write(uint64_t a, const void *p, size_t n) {
+    if (!in_controller(a, n))
+      return g_state->dma.write(DmaClient::Usb2, a, p, n);
+    memcpy(reinterpret_cast<uint8_t *>(regs_) + (a - USB_OTG_BASE), p, n);
+    return true;
   }
 
-  void qh_write(uint64_t a, const uint8_t *p, int n) {
-    for (int i = 0; i < n; i += 4) {
-      uint32_t v = 0;
-      memcpy(&v, p + i, std::min(4, n - i));
-      qh_write32(a + i, v);
-    }
+  bool prime_one(int bit) {
+    uint64_t qh = qh_addr(2 * (bit & 15) + (bit >> 4));
+    uint32_t next;
+    if (!qh_read(qh + 8, &next, sizeof(next)))
+      return false;
+    if (next & 1)
+      return true;                           // nothing queued
+    uint32_t head[3] = {next & ~0x1Fu, next, 0};
+    if (!g_state->dma.read(DmaClient::Usb2, head[0] + 4, &head[2], 4) ||
+        !qh_write(qh + 4, head, sizeof(head)))
+      return false;
+    reg(R_STATUS) |= 1u << bit;
+    return true;
   }
 
   void prime(uint32_t mask) {
+    reg(R_PRIME) |= mask;
     for (int bit = 0; bit < 32; bit++) {
       if (!(mask & (1u << bit)))
         continue;
-      int ep = bit & 15, in = bit >> 4;
-      uint64_t qh = qh_addr(2 * ep + in);
-      uint32_t next = qh_read32(qh + 8);
-      if (next & 1)
-        continue;                           // nothing queued
-      uint32_t dtd = next & ~0x1Fu;
-      uint32_t token = 0;
-      mem_read(dtd + 4, &token, 4);
-      qh_write32(qh + 4, dtd);
-      qh_write32(qh + 0xC, token);
-      reg(R_STATUS) |= 1u << bit;
+      if (prime_one(bit))
+        reg(R_PRIME) &= ~(1u << bit);
+      else
+        reg(R_USBSTS) |= USBSTS_UEI;
     }
-    reg(R_PRIME) = 0;                       // priming is instant
   }
 
   // Move data through the primed dTD chain of queue head `index`: into buf
@@ -1447,18 +1444,35 @@ private:
   // short dTD or at the end of the chain; if the data runs out exactly at a
   // dTD boundary with more dTDs queued, the endpoint stays primed on the
   // next one. A zero-length transfer retires the first dTD.
-  int transfer(int index, uint8_t *buf, int len, bool to_host) {
+  int transfer(int index, uint8_t *buf, int len, bool to_host,
+               bool *short_pkt = nullptr) {
+    auto fault = [&]() {
+      reg(R_USBSTS) |= USBSTS_UEI;
+      return XFER_NAK;
+    };
     uint64_t qh = qh_addr(index);
-    uint32_t dtd = qh_read32(qh + 4) & ~0x1Fu;
+    uint32_t q[2]; // capabilities, current dTD
+    if (!qh_read(qh, q, sizeof(q)))
+      return fault();
+    uint32_t dtd = q[1] & ~0x1Fu;
     UTRACE("ep %d %s: dTD @%08X, host %s %d bytes\n", index / 2,
            to_host ? "IN" : "OUT", dtd, to_host ? "takes up to" : "sends", len);
+
+    // Keep OUT data, token retirements and the queue cursor pending until
+    // the whole dTD chain is accessible. IN data is private to the host
+    // until we report a successful byte count.
+    constexpr unsigned max_dtd = 64;
+    uint32_t tokens[max_dtd], head[3];
+    std::vector<DmaWrite> writes;
+    auto &dma = g_state->dma;
     int moved = 0;
     bool ioc = false, primed_on = false;
-    uint32_t last = dtd, last_token = qh_read32(qh + 0xC), next = 1;
-    for (int guard = 0; guard < 64; guard++) {
-      uint32_t d[7] = {};
-      if (!dtd || !mem_read(dtd, d, sizeof(d)) || !(d[1] & DTD_ACTIVE))
-        break;
+    for (unsigned j = 0;; ++j) {
+      uint32_t d[7];
+      if (j == max_dtd || !dma.read(DmaClient::Usb2, dtd, d, sizeof(d)))
+        return fault();
+      if (!(d[1] & DTD_ACTIVE))
+        return XFER_NAK;
       uint32_t size = (d[1] >> 16) & 0x7FFF;
       uint32_t n = std::min<uint32_t>(size, (uint32_t)(len - moved));
       // Page 0 carries the starting offset; pages 1-4 are 4 KiB frames.
@@ -1466,42 +1480,46 @@ private:
       for (uint32_t i = 0; i < n;) {
         uint32_t pos = off0 + i;
         if ((pos >> 12) > 4)
-          break;
+          return fault();
         uint32_t addr = (d[2 + (pos >> 12)] & ~0xFFFu) | (pos & 0xFFF);
         uint32_t chunk = std::min<uint32_t>(n - i, 0x1000 - (pos & 0xFFF));
-        if (to_host)
-          mem_read(addr, buf + moved + i, chunk);
-        else
-          mem_write(addr, buf + moved + i, chunk);
+        if (to_host) {
+          if (!dma.read(DmaClient::Usb2, addr, buf + moved + i, chunk))
+            return fault();
+        } else {
+          writes.push_back({addr, buf + moved + i, chunk});
+        }
         i += chunk;
       }
       moved += (int)n;
-      uint32_t token = (d[1] & ~(0x7FFFu << 16) & ~DTD_ACTIVE) |
-                       ((size - n) & 0x7FFF) << 16;
-      mem_write(dtd + 4, &token, 4);
+      tokens[j] = (d[1] & ~(0x7FFFu << 16) & ~DTD_ACTIVE) | ((size - n) << 16);
+      writes.push_back({dtd + 4, &tokens[j], 4});
       ioc |= (d[1] & DTD_IOC) != 0;
-      last = dtd;
-      last_token = token;
-      next = d[0];
-      if (n < size || (next & 1))
+      head[0] = dtd;
+      head[1] = d[0];
+      head[2] = tokens[j];
+      if (n < size || (d[0] & 1))
         break;                              // short, or the chain ended
-      dtd = next & ~0x1Fu;
+      dtd = d[0] & ~0x1Fu;
       if (moved == len) {
         primed_on = true;                   // more queued, nothing to give
+        head[0] = head[1] = dtd;
+        if (!dma.read(DmaClient::Usb2, dtd + 4, &head[2], 4))
+          return fault();
         break;
       }
     }
-    if (primed_on) {
-      uint32_t token = 0;
-      mem_read(dtd + 4, &token, 4);
-      qh_write32(qh + 4, dtd);
-      qh_write32(qh + 8, dtd);
-      qh_write32(qh + 0xC, token);
+    bool local = in_controller(qh + 4, sizeof(head));
+    if (!local)
+      writes.push_back({qh + 4, head, sizeof(head)});
+    if (!dma.writev(DmaClient::Usb2, writes.data(), writes.size()))
+      return fault();
+    if (local && !qh_write(qh + 4, head, sizeof(head)))
+      return fault();
+    if (short_pkt)
+      *short_pkt = moved < len && ends_transfer(q[0], moved);
+    if (primed_on)
       return moved;
-    }
-    qh_write32(qh + 4, last);
-    qh_write32(qh + 8, next);
-    qh_write32(qh + 0xC, last_token);
     uint32_t bit = index & 1 ? 1u << (16 + index / 2) : 1u << (index / 2);
     reg(R_STATUS) &= ~bit;
     reg(R_COMPLETE) |= bit;
@@ -1518,8 +1536,8 @@ Usb2d g_usb2d;
 // The device side of an xHCI controller, as bdk's xusbd.c drives it on
 // Mariko (register layout in usb_t210.h, TRB and context layouts in xusbd.c).
 // Endpoints are numbered as device context indexes: 0 is the control
-// endpoint, 2n and 2n + 1 endpoint n's OUT and IN. Each has a context (16 words at ECP +
-// 64 * index: word 2 holds its transfer ring's dequeue pointer and DCS) and a
+// endpoint, 2n and 2n + 1 endpoint n's OUT and IN. Each has a context (16
+// words at ECP + 64 * index: words 2-3 hold the dequeue pointer and DCS) and a
 // ring of 16-byte TRBs the driver fills - Data and Status TRBs on the control
 // ring, Normal TRBs on the bulk ones, a Link TRB closing each ring - ringing
 // the doorbell (DB) after each. The controller answers on the event ring: two
@@ -1582,21 +1600,26 @@ public:
       reg(off) &= ~val;
       return;
     case X_EP_RELOAD:
-      for (int i = 0; i < 6; i++)
-        if (val & (1u << i)) {
-          load_ring(i);
-          UTRACE("reload ep %d: ring %08X dcs %u\n", i, rings_[i].deq,
-                 rings_[i].dcs);
-        }
-      return;                               // reads back 0: done
-    case X_ECP:
-      reg(off) = val;
-      load_ring(0);                         // the control endpoint's context
+      for (int i = 0; i < kRings; i++) {
+        uint32_t bit = 1u << i;
+        if (!(val & bit))
+          continue;
+        // A failed reload must not resume a stale ring. The driver can
+        // repair the mapping and request the reload again.
+        if (load_ring(i))
+          reg(off) &= ~bit;
+        else
+          reg(off) |= bit;
+      }
       return;
-    case X_EREP:
+    case X_ECP:
+    case X_ECP + 4:
+      // Drivers can write the two halves in either order. Fetch the
+      // control context on first use, once the full pointer is available.
       reg(off) = val;
-      enq_ = val & ~0xFu;
-      ecs_ = val & 1;
+      for (auto &r : rings_)
+        r = Ring();
+      reg(X_EP_RELOAD) = 0;
       return;
     default:
       if (off < kSize)
@@ -1610,8 +1633,6 @@ public:
     for (auto &r : rings_)
       r = Ring();
     armed_ = connected_ = false;
-    enq_ = 0;
-    ecs_ = 1;
     seq_ = 0;
   }
 
@@ -1619,25 +1640,30 @@ public:
 
   bool attached() override { return (reg(X_CTRL) & XCTRL_ENABLE) && armed_; }
 
-  void bus_reset() override {
+  bool bus_reset() override {
+    if (!post_event(0, 0, COMP_SUCCESS << 24, TRB_PORT_EV << 10))
+      return false;
     connected_ = true;
     uint32_t ps = reg(X_PORTSC) & ~(XPS_PLS_MASK | (0xFu << 10) | XPS_PR);
     reg(X_PORTSC) = ps | XPS_CCS | XPS_PED | XPS_PS_HS |
                     (PLS_U0 << XPS_PLS_SHIFT) | XPS_CSC | XPS_PRC;
-    post_event(0, 0, COMP_SUCCESS << 24, TRB_PORT_EV << 10);
+    return true;
   }
 
   bool reset_taken() override {
     return !(reg(X_PORTSC) & (XPS_CSC | XPS_PRC));
   }
 
-  void setup(const uint8_t pkt[8]) override {
+  bool setup(const uint8_t pkt[8]) override {
     uint32_t lo, hi;
     memcpy(&lo, pkt, 4);
     memcpy(&hi, pkt + 4, 4);
+    if (!post_event(lo, hi, (seq_ & 0xFFFF) | COMP_SUCCESS << 24,
+                    TRB_SETUP_EV << 10))
+      return false;
+    ++seq_;
     reg(X_EP_HALT) &= ~1u;                  // a SETUP clears a stalled EP0
-    post_event(lo, hi, (seq_++ & 0xFFFF) | COMP_SUCCESS << 24,
-               TRB_SETUP_EV << 10);
+    return true;
   }
 
   // The Setup event is on the ring; the data and status stages wait on the
@@ -1652,9 +1678,7 @@ public:
       // for ends its transfer only on a short or zero-length packet; this
       // side appends no ZLP of its own. The max packet size is in word 1 of
       // the endpoint context.
-      uint32_t w1 = 0;
-      mem_read(ctx_addr(dci) + 4, &w1, 4);
-      uint32_t mps = w1 >> 16;
+      uint32_t mps = rings_[dci].mps;
       *short_pkt = n < max && (n == 0 || !mps || n % mps);
     }
     return n;
@@ -1672,44 +1696,66 @@ private:
   static constexpr uint32_t kSize = 0xA000; // XHCI regs, then PCI (+0x8000), DEV (+0x9000)
   uint32_t regs_[kSize / 4] = {};
   bool armed_ = false, connected_ = false;
-  uint32_t enq_ = 0, ecs_ = 1, seq_ = 0;
+  uint32_t seq_ = 0;
 
+  static constexpr int kRings = 6;
   struct Ring {
-    uint32_t deq = 0;
-    uint32_t dcs = 0;
-    bool valid = false;
-  } rings_[6];                              // endpoints 0 to 2
+    uint64_t deq = 0;
+    uint32_t dcs = 0, mps = 0;
+    bool loaded = false; // IOVA zero can itself be mapped.
+  } rings_[kRings];                         // endpoints 0 to 2
 
   uint32_t &reg(uint32_t off) { return regs_[(off % kSize) / 4]; }
 
-  uint32_t ctx_addr(int dci) { return (reg(X_ECP) & ~0xFu) + dci * 64; }
-
-  void load_ring(int dci) {
-    uint32_t w2 = 0;
-    if (!reg(X_ECP) || !mem_read(ctx_addr(dci) + 8, &w2, 4))
-      return;
-    rings_[dci].deq = w2 & ~0xFu;
-    rings_[dci].dcs = w2 & 1;
-    rings_[dci].valid = rings_[dci].deq != 0;
+  static uint64_t addr64(uint32_t lo, uint32_t hi) {
+    return lo | (uint64_t(hi) << 32);
+  }
+  uint64_t reg_ptr(uint32_t off) { return addr64(reg(off) & ~0xFu, reg(off + 4)); }
+  uint64_t ctx_addr(int dci, uint32_t off) {
+    uint64_t base = reg_ptr(X_ECP), offset = dci * 64 + off;
+    // Send an overflowing address to the bus as out of range. Never let
+    // a high ECP wrap around to a valid mapping at the bottom of the IOVA.
+    return base > UINT64_MAX - offset ? UINT64_MAX : base + offset;
   }
 
-  // Write an event at the enqueue pointer, with the producer cycle bit.
-  void post_event(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
-    if (!enq_)
-      return;
-    uint32_t trb[4] = {w0, w1, w2, (w3 & ~1u) | ecs_};
-    mem_write(enq_, trb, sizeof(trb));
-    uint32_t seg0 = reg(X_ERST0) & ~0xFu, seg1 = reg(X_ERST1) & ~0xFu;
+  bool load_ring(int dci) {
+    uint32_t words[3]; // endpoint context words 1..3
+    if (!g_state->dma.read(DmaClient::Xusb, ctx_addr(dci, 4), words, sizeof(words)))
+      return false;
+    auto &r = rings_[dci];
+    r.deq = addr64(words[1] & ~0xFu, words[2]);
+    r.dcs = words[1] & 1;
+    r.mps = words[0] >> 16;
+    r.loaded = true;
+    UTRACE("reload ep %d: ring %08llX dcs %u\n", dci, (unsigned long long)r.deq, r.dcs);
+    return true;
+  }
+
+  // Resolve every destination before the first byte lands. A denied page
+  // leaves both rings, the context and the OUT buffer intact for a retry.
+  bool post_event(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                  DmaWrite data = {}, DmaWrite context = {}) {
+    uint64_t enq = reg_ptr(X_EREP);
+    uint32_t ecs = reg(X_EREP) & 1;
+    uint32_t trb[4] = {w0, w1, w2, (w3 & ~1u) | ecs};
+    if (!g_state->dma.writev(DmaClient::Xusb,
+                             {data, context, {enq, trb, sizeof(trb)}}))
+      return false;
+    uint64_t seg0 = reg_ptr(X_ERST0), seg1 = reg_ptr(X_ERST1);
     uint32_t n0 = reg(X_ERSTSZ) & 0xFFFF, n1 = reg(X_ERSTSZ) >> 16;
-    enq_ += 16;
-    if (enq_ == seg0 + n0 * 16) {
-      enq_ = seg1;
-    } else if (enq_ == seg1 + n1 * 16) {
-      enq_ = seg0;
-      ecs_ ^= 1;
+    enq += 16;
+    bool end0 = enq >= seg0 && enq - seg0 == n0 * 16;
+    bool end1 = enq >= seg1 && enq - seg1 == n1 * 16;
+    if (end0 && n1) {
+      enq = seg1;
+    } else if (n1 ? end1 : end0) {
+      enq = seg0;
+      ecs ^= 1;
     }
-    reg(X_EREP) = enq_ | ecs_;
+    reg(X_EREP) = uint32_t(enq) | ecs;
+    reg(X_EREP + 4) = uint32_t(enq >> 32);
     reg(X_ST) |= XST_IP;
+    return true;
   }
 
   // Complete the TRB at ring `dci`'s dequeue pointer: move data into buf (to
@@ -1717,43 +1763,52 @@ private:
   // match: on the control ring a Data or Status TRB of this direction, on a
   // bulk ring a Normal TRB.
   int transfer(int dci, bool to_host, uint8_t *buf, int len) {
+    if (dci >= kRings || (reg(X_EP_RELOAD) & (1u << dci)))
+      return XFER_NAK;
     if (reg(X_EP_HALT) & (1u << dci))
       return XFER_STALL;
-    Ring &r = rings_[dci];
-    if (!r.valid)
+    if (!dci && !rings_[0].loaded && !load_ring(0))
+      return XFER_NAK;
+    // Follow links speculatively, including cycle toggles. Commit only
+    // after the transfer and its completion event both succeed.
+    Ring r = rings_[dci];
+    if (!r.loaded)
       return XFER_NAK;
     uint32_t t[4] = {};
     for (int guard = 0; guard < 4; guard++) {
-      if (!mem_read(r.deq, t, sizeof(t)) || (t[3] & 1) != r.dcs)
+      if (!g_state->dma.read(DmaClient::Xusb, r.deq, t, sizeof(t)) ||
+          (t[3] & 1) != r.dcs)
         return XFER_NAK;
       if (((t[3] >> 10) & 0x3F) != TRB_LINK)
         break;
       if (t[3] & 2)                         // toggle cycle
         r.dcs ^= 1;
-      r.deq = t[0] & ~0xFu;
+      r.deq = addr64(t[0] & ~0xFu, t[1]);
     }
     uint32_t type = (t[3] >> 10) & 0x3F;
     bool dir_in = (t[3] >> 16) & 1;
-    UTRACE("ep %d %s: TRB @%08X type %u dir %u len %u\n", dci,
-           to_host ? "IN" : "OUT", r.deq, type, dir_in, t[2] & 0x1FFFF);
+    UTRACE("ep %d %s: TRB @%08llX type %u dir %u len %u\n", dci,
+           to_host ? "IN" : "OUT", (unsigned long long)r.deq, type, dir_in,
+           t[2] & 0x1FFFF);
     if (dci == 0 ? !((type == TRB_DATA || type == TRB_STATUS) && dir_in == to_host)
                  : type != TRB_NORMAL)
       return XFER_NAK;
     uint32_t size = type == TRB_STATUS ? 0 : t[2] & 0x1FFFF;
     uint32_t n = std::min<uint32_t>(size, (uint32_t)std::max(len, 0));
-    if (n) {
-      if (to_host)
-        mem_read(t[0], buf, n);
-      else
-        mem_write(t[0], buf, n);
-    }
+    uint64_t data = addr64(t[0], t[1]);
+    if (to_host && n && !g_state->dma.read(DmaClient::Xusb, data, buf, n))
+      return XFER_NAK;
     uint32_t left = size - n;
-    post_event(r.deq, 0, left | (left ? COMP_SHORT_PKT : COMP_SUCCESS) << 24,
-               TRB_TRANSFER_EV << 10 | (uint32_t)dci << 16);
-    r.deq += 16;
-    // Keep the context's dequeue pointer current, as the controller does.
-    uint32_t w2 = r.deq | r.dcs;
-    mem_write(ctx_addr(dci) + 8, &w2, 4);
+    uint64_t next = r.deq + 16;
+    uint32_t cursor[2] = {uint32_t(next) | r.dcs, uint32_t(next >> 32)};
+    if (!post_event(uint32_t(r.deq), uint32_t(r.deq >> 32),
+                    left | (left ? COMP_SHORT_PKT : COMP_SUCCESS) << 24,
+                    TRB_TRANSFER_EV << 10 | (uint32_t)dci << 16,
+                    {data, buf, to_host ? 0u : n},
+                    {ctx_addr(dci, 8), cursor, sizeof(cursor)}))
+      return XFER_NAK;
+    r.deq = next;
+    rings_[dci] = r;
     return (int)n;
   }
 };

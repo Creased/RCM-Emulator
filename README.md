@@ -200,6 +200,18 @@ Audio goes to WASAPI on Windows and ALSA/PulseAudio on Linux; SDL picks the
 backend, so nothing in the emulator cares which. `RCM_EMU_NO_AUDIO=1` skips
 playback entirely, which is what CI uses since a runner has no sound device.
 
+## Device DMA and the Tegra SMMU
+
+XUSB, SD and eMMC use physical addresses after reset. A guest can enable
+the Tegra system MMU through the [memory controller](DESIGN.md#device-dma-and-the-tegra-smmu)
+to give each device its own address space. Unicorn continues to run the BPMP
+and CPU0 with their existing memory maps. USB2 uses checked physical DMA.
+
+On a rejected request, look for `[dma]` in the log. The guest can read the
+client, direction and fault address from `MC_ERR_STATUS` and `MC_ERR_ADR`.
+XUSB leaves the transfer pending. SDMMC reports a data or descriptor error.
+Neither reports transfer success after a failed DMA operation.
+
 ## BPMP interrupts and watchdogs
 
 The ARM32 BPMP can wait for an interrupt with `STOP_UNTIL_IRQ`, or select
@@ -274,7 +286,8 @@ initialisation.
 ## Tests
 
 ```bash
-make test                                   # CPU, SE, USB, storage, display and Joy-Cons (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test                                   # All suites below (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
 make test-storage                           # Host block image tests and SDMMC guest on disposable media
 make test-display                           # Just the display guests and host timing/color tests
@@ -296,6 +309,11 @@ additional input files. Logs stay under `tests/`.
   at EL3 so it can test the timer without EL3 firmware.
 - **SE and USB** check crypto vectors, USB mass storage (including SD overlay
   readback), HID and NBD.
+- **[DMA](tests/dma/)** checks physical bounds, page and section mappings,
+  permissions, fault registers and separate SDMMC address spaces. The
+  [Mariko guests](tests/usb/payload.c) exercise 34-bit XUSB addresses,
+  noncontiguous pages, failed data and completion writes, a retry after
+  remapping, and baseline disk checksums with translation disabled.
 - **[Storage](tests/storage/)** checks image selection, partition bounds,
   large offsets, split transfers, partial DMA writes and guest resets.
   SHA-256 checks cover both disposable and direct writes to generated images.
@@ -552,9 +570,10 @@ flowchart LR
     root --> t210["t210/<br/>(SoC peripheral models)"]
     root --> display["display/"]
     root --> linux["linux/<br/>kernel boot: boot.c, shim.S, run.sh"]
-    root --> tests["tests/<br/>ccplex/, kernelcpu/, se/, usb/, display/, joycon/, hwtest/"]
+    root --> tests["tests/<br/>bpmp/, ccplex/, kernelcpu/, se/, usb/, dma/, storage/, display/, joycon/, hwtest/"]
 
     t210 --> mmio["mmio.{h,cpp}<br/>memory_map.h<br/>regcache.h, tegra_bl.h"]
+    t210 --> dma["dma_bus.{h,cpp}<br/>Device DMA and Tegra SMMU"]
     t210 --> cpus["bpmp.{h,cpp} BPMP clock<br/>ccplex.{h,cpp} CPU0 (A57)<br/>gic.{h,cpp} GIC-400"]
     t210 --> pcie["pcie.{h,cpp}<br/>root complex + CYW4356"]
     t210 --> se["se_engine.{h,cpp}<br/>AES-128, SHA-256, RSA, RNG"]

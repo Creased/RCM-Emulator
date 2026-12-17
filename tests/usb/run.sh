@@ -119,6 +119,40 @@ st=$(run 2 "$DIR/payload_2.bin" --usb-host --oem mariko)
 check_host "$DIR/out_2.log" "XUSB controller"
 [ "$st" -eq 0 ] || { echo "  FAIL  XUSB controller: emulator exit $st"; fail=1; }
 
+# Every complete session, including the event fault retry, must retain
+# the original disk CRCs.
+for n in 6 9 10; do
+    case "$n" in
+        6) name="XUSB scattered"; marker='scattered XUSB DMA, identity untouched' ;;
+        9) name="XUSB bypass"; marker='SMMU disabled, identity DMA restored' ;;
+        10) name="XUSB event retry"; marker='event page restored, retrying CBW' ;;
+    esac
+    st=$(run "$n" "$DIR/payload_$n.bin" --usb-host --oem mariko)
+    log=$DIR/out_$n.log
+    check_host "$log" "$name"
+    expect "$log" 'disk crc32 first 6A33670F last 88C912BE all 945F5CA9' "$name: baseline CRCs"
+    expect "$log" "usb test: $marker" "$name: guest checked DMA routing"
+    expect_not "$log" 'usb test: FAIL' "$name: no guest failure"
+    [ "$st" -eq 0 ] || { echo "  FAIL  $name: emulator exit $st"; fail=1; }
+done
+
+# Fail the first bulk OUT after enumeration, 16 bytes into the CBW.
+for n in 7 8; do
+    case "$n" in
+        7) reason=read-only ;;
+        8) reason=absent ;;
+    esac
+    name="XUSB $reason page"
+    st=$(run "$n" "$DIR/payload_$n.bin" --usb-host --oem mariko)
+    log=$DIR/out_$n.log
+    expect "$log" 'configuration 1: mass storage' "$name: enumeration completed"
+    expect "$log" "usb test: $reason page blocked CBW, no writes or event" \
+        "$name: MC reports the second page and the command stays pending"
+    expect_not "$log" '\[usb-host\] LUN 0:' "$name: INQUIRY never completes"
+    expect_not "$log" 'usb test: FAIL' "$name: no guest failure"
+    [ "$st" -eq 0 ] || { echo "  FAIL  $name: emulator exit $st"; fail=1; }
+done
+
 st=$(run 4 "$DIR/payload_4.bin" --usb-host)
 check_host "$DIR/out_4.log" "write-protected disk" ro
 [ "$st" -eq 0 ] || { echo "  FAIL  write-protected disk: emulator exit $st"; fail=1; }
