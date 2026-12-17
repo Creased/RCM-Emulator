@@ -288,7 +288,7 @@ int main(int argc, char *argv[]) {
     if (argc < 2) {
         picked = payload_picker_run();
         if (picked.empty()) {
-            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--boot0 <boot0.bin>] [--rawnand <rawnand_prefix>] [--prod-keys <prod.keys>] [--oem erista|mariko] [--joycon none|left|right|both] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
+            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--boot0 <boot0.bin>] [--rawnand <rawnand_prefix>] [--prod-keys <prod.keys>] [--oem erista|mariko] [--display-diagnostics] [--joycon none|left|right|both] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
             fprintf(stderr, "\nControls:\n");
             fprintf(stderr, "  Arrow Up/Down = VOL+/VOL- buttons\n");
             fprintf(stderr, "  Enter         = POWER button\n");
@@ -341,6 +341,8 @@ int main(int argc, char *argv[]) {
             rawnand_prefix = argv[++i];
         } else if (strcmp(argv[i], "--prod-keys") == 0 && i + 1 < argc) {
             prod_keys_path = argv[++i];
+        } else if (strcmp(argv[i], "--display-diagnostics") == 0) {
+            state.display_diagnostics = true;
         } else if (strcmp(argv[i], "--joycon") == 0) {
             std::string side = i + 1 < argc ? argv[++i] : "";
             if (side != "none" && side != "left" && side != "right" && side != "both") {
@@ -595,6 +597,8 @@ int main(int argc, char *argv[]) {
 
     printf("\n[emu] Starting emulation...\n");
     printf("[emu] Esc quit | M hardware config | C UART console\n\n");
+
+    state.display_frame = sdl_display_frame;
 
     // ---- Emulation loop ----
     // We run emulation in batches, interleaving with SDL event handling

@@ -229,6 +229,7 @@ initialisation.
 
 ```bash
 make test                                   # CPU, SE, USB, display and Joy-Cons (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test-display                           # Just the display guests and host timing/color tests
 tests/hwtest/build.sh build-hwtest          # build hwtest-rcm (+ gcc-aarch64-linux-gnu)
 tests/hwtest/run.sh ./rcm_emu build-hwtest/hwtest-rcm/build/hwtest.bin
 ```
@@ -246,6 +247,9 @@ additional input files. Logs stay under `tests/`.
 - **Display** compares all pixels of six stock frames, six with explicit
   display startup and VIC configuration, and two with CPU-written tiled
   input. Portable cases 3–5 also check raw VIC output before scanout.
+  The [controller guests](tests/display/p2.c) check interrupt routing,
+  syncpoints, configuration loads and seven consecutive captures with
+  palette, matrix, background and blending changes.
 - **[Wired Joy-Cons](tests/joycon/)** tests the serial protocol, GPIO,
   loopback, controller input, disconnects and UART console ownership in an
   ARM guest. A host test checks the exact timing of delayed replies and
@@ -268,6 +272,51 @@ call and portable display cases 3, 4 and 6. The VIC round trip in case 5
 matched, but its CPU-written input variant differed. Keep the CPU-generated
 inputs and direct output checks independent so matching read and write errors
 cannot hide each other. RCM runs every case under Unicorn.
+
+## Display timing and color
+
+The panel (head A) and dock TV (head B) have independent 60 Hz guest
+clocks. The host can present at a different rate. Use the diagnostic
+flag when testing a display driver, for example
+
+```bash
+./rcm_emu payload.bin --display-diagnostics --input-script "1000 SNAP first.rgba, +0 SNAP second.rgba"
+```
+
+The two captures come from successive panel frames. Each file contains
+BGRA pixels and has a companion `.meta` with the width and height. The
+boot framebuffer supplies frames until the guest writes `DISPLAY_COMMAND`.
+An explicit STOP holds pending captures until scanout resumes.
+
+- **Compatibility.** By default, head A always reports frame end and
+  vertical blank to polling payloads. `--display-diagnostics` exposes its
+  actual interrupt status and warns once per reset about legacy scanout
+  before head enable, zero active dimensions or a VIC compose without
+  a successful configuration load. Head B always reports timed status.
+  Staging a window during explicit STOP is allowed.
+- **Timing.** Continuous mode counts every elapsed frame, including
+  frames crossed during a guest sleep. Non-continuous mode arms one
+  frame on entry. The first `NC_HOST_TRIG` can start that same frame,
+  and subsequent strobes request one frame each. `INT_ENABLE` selects
+  which events latch. A set `INT_MASK` bit passes its event to the GIC
+  (SPI 73 for A, 74 for B). Write ones to `INT_STATUS` to acknowledge.
+  Enabled host1x VSYNC syncpoints count frames independently of the mask.
+- **VIC.** Writing bit 2 of `VIC_BL_CONFIG` latches the configuration
+  at `VIC_SC_PRAMBASE`. Changing the structure in RAM requires a new
+  load to take effect. For compatibility, programming the base without
+  issuing a load reads the structure at compose time.
+- **Color.** Each head blends windows over its own background, then
+  applies LUT1, a signed 3×3 color matrix and LUT2 if the CMU is enabled.
+  Palette writes refresh the panel even when the framebuffer is unchanged.
+  TV output still requires a trained dock link. The model uses a fixed
+  refresh rate and immediate CMU control and table reads. It does not
+  simulate pixel-clock dividers, dithering or table-access contention.
+
+The [timing](t210/dc_timing.cpp) and [color](t210/dc_color.cpp) models
+use the existing Unicorn MMIO bus. The
+[upstream display controller](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/ahb/host1x/modules/dc/dc.c)
+and [VIC configuration trigger](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/ahb/host1x/modules/gr2d/gr2d_module.c)
+are comparison references.
 
 ## Mounting a gadget's disk
 
@@ -421,6 +470,7 @@ is attached, `UART` and `UARTFILE` log a warning and skip injection.
 | --------------------- | ------------- | --------------------------------------------------------- |
 | `--sd`                | `sd.img`      | Back the SD card (SDMMC1) with this raw FAT32 image. Without it (and with no `sd.img` in the working directory) the slot is empty. |
 | `--joycon`            | `none`, `left`, `right`, `both` | Attach wired controllers at startup. Defaults to `none`. |
+| `--display-diagnostics` | None | Enable [display setup warnings and timed head A status](#display-timing-and-color). |
 | `--boot0`             | `BOOT0`       | eMMC BOOT0 partition file (SDMMC4).                       |
 | `--rawnand`           | `rawnand.bin` | eMMC GPP partition prefix (auto-detects `.00`, `.01`, …). |
 | `--prod-keys`         | `prod.keys`   | Override BIS keys from a Lockpick-style key file.         |
@@ -431,7 +481,7 @@ is attached, `UART` and `UARTFILE` log a warning and skip injection.
 | `--usb-host`          | `nbd[:port]` (optional) | A PC on the USB-C port. It enumerates whatever USB gadget the payload brings up; a mass storage disk is read back (checked against the SD image), its last 8 sectors are written back unchanged and read again unless it is write-protected, and it is ejected; HID reports are polled. With `nbd` the disk is served over NBD on 127.0.0.1 (port 10809 by default) until the client disconnects, then ejected - see [Mounting a gadget's disk](#mounting-a-gadgets-disk). Logged as `[usb-host]`; `RCM_USB_TRACE=1` traces every transfer. Overrides `[usb] host` and `[usb] nbd_port` in the ini. |
 | `--load`              | `FILE@ADDR`   | Place a file in DRAM before the payload starts, the way a bootloader leaves a kernel and its device tree; repeatable. See [Booting Linux on CPU0](#booting-linux-on-cpu0). |
 | `--dock`              | `nintendo` \| `thirdparty` \| `charger` \| `none`, `:notv` | What is on the USB-C port, behind the BM92T36: a Nintendo dock (057E:2003, 15 V, Nintendo's alt mode, DisplayPort on pin D), a third-party adapter (Fresco Logic 1D5C:7102, four power profiles, the DisplayPort SVID) or the Nintendo charger (057E:2004, no video). A dock's DisplayPort-to-HDMI converter answers on DPAUX1 (DPCD 1.2, the TV's EDID over I2C-over-AUX), and SOR1 judges link training lane by lane against the board's wiring; once trained, head B's frames show in a TV window. `:notv` leaves the dock's HDMI empty. `RCM_EMU_TV_SNAP=file` saves the TV picture, `RCM_EMU_DPTRACE=file` traces DPAUX1 and SOR1. Overrides `[dock] kind` and `[dock] tv` in the ini. Default `none`. |
-| `--input-script`      | file or spec  | Scripted input keyed to emulated time: `<ms> P\|U\|D [hold_ms]` presses POWER / VOL+ / VOL-, `<ms> TAP <x> <y> [hold_ms]` taps the touchscreen at (x, y) in the 1280x720 picture, `<ms> SNAP <file>` saves the next displayed frame to `<file>` (raw B, G, R, A like `last_fb.rgba`, size in the matching `.meta`), `+N` times an event N ms after the previous one. Events are separated by `,`, `;` or newlines. |
+| `--input-script`      | file or spec  | `<ms> P\|U\|D [hold_ms]` presses POWER / VOL+ / VOL-, `<ms> TAP <x> <y> [hold_ms]` taps the touchscreen at (x, y) in the 1280x720 picture, and `<ms> SNAP <file>` queues a capture of the next guest panel frame. Use `+N` to schedule an event N ms after the previous one. Separate events with commas, semicolons or newlines. |
 | `--auto-pin-recovery` | (none)        | Drive the Lockpick PIN-recovery menu without user input.  |
 | `--auto-te-script`    | (none)        | Drive `recover_pin.te` in TegraExplorer without input.    |
 

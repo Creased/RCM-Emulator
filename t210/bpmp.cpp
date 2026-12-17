@@ -181,7 +181,9 @@ void hook_block(uc_engine *uc, uint64_t address, uint32_t size, void *ud) {
   EmuState *s = (EmuState *)ud;
   commit(s, clk.pending);
   clk.pending = 0;
-  if (s->insn_count >= clk.limit) {
+  // Return before the first block of the next display frame. In particular
+  // a guest may overwrite a surface immediately after seeing V_BLANK.
+  if (s->insn_count >= clk.limit || s->emu_usec >= s->display_deadline_us) {
     uc_emu_stop(uc);
     return;
   }

@@ -1705,9 +1705,8 @@ void i2c_write(EmuState *state, uint64_t addr, uint32_t val) {
 // (The hardware stages this twice, UPDATE then ACT_REQ; every payload writes
 // both back to back, so one step is enough.)
 //
-// The rest of the DC is plain read-back storage, except the two words that
-// payloads poll: STATE_CONTROL (requests complete at once) and INT_STATUS
-// (a frame has always just ended).
+// STATE_CONTROL's window requests complete immediately. The heads' frame
+// clocks run in guest time, independently of host rendering.
 
 static constexpr uint32_t kDcCmdIntStatus     = 0x037;
 static constexpr uint32_t kDcCmdStateControl  = 0x041;
@@ -1758,50 +1757,66 @@ static DcHead dc_head(EmuState *s, uint64_t addr) {
           &s->dc_programmed, 'A'};
 }
 
-// Head B's interrupts are real: FRAME_END and V_BLANK latch once per frame
-// while the head runs (DISPLAY_COMMAND C_DISPLAY), clear on a write of 1,
-// and drive GIC SPI 74 when enabled - which a kernel's vblank waits need.
-// Head A keeps reading "a frame has just ended" for the payloads that poll.
-static uint32_t dcb_int_latch = 0;
-static uint64_t dcb_last_frame = 0;
-static bool dcb_running(EmuState *s) {
-  return ((mmio_regs.get(DISPLAY_B_BASE + 0x032 * 4) >> 5) & 3) == 1;
-}
-static void dcb_frames(EmuState *s) {
-  if (!dcb_running(s))
-    return;
-  uint64_t f = s->emu_usec / 16667;
-  if (f != dcb_last_frame) {
-    dcb_last_frame = f;
-    dcb_int_latch |= (1u << 1) | (1u << 2);
-  }
-  uint32_t en = mmio_regs.get(DISPLAY_B_BASE + 0x039 * 4);
-  gic_set_spi(74, (dcb_int_latch & en) != 0);
+static void dc_schedule(EmuState *s) {
+  uint64_t next = s->legacy_snap_us ? s->legacy_snap_us : UINT64_MAX;
+  for (const auto &head : s->dc)
+    if (head.timing.scanning())
+      next = std::min(next, head.timing.next_us);
+  s->display_deadline_us = next;
 }
 
-// DC_CMD_CONT_SYNCPT_VSYNC (0x028): SYNCPT_VSYNC_ENABLE (bit 8) makes the
-// head increment host1x syncpoint INDX (7:0) once per frame. A frame counter
-// that needs no interrupt logic: hekate's panel uses 9, hwtest's TV check 11.
-static void dc_syncpt_tick(EmuState *s, uint64_t base, uint64_t *last) {
-  uint32_t cmd = mmio_regs.get(base + 0x032 * 4);
-  uint32_t sv = mmio_regs.get(base + 0x028 * 4);
-  uint64_t f = s->emu_usec / 16667;
-  if (((cmd >> 5) & 3) != 1 || !(sv & (1u << 8))) {
-    *last = f;
-    return;
+// Warn once per head per reset. Legacy guests can still show their picture.
+static void dc_check_scanout(EmuState *s, unsigned id) {
+  if (!s->display_diagnostics) return;
+  auto &head = s->dc[id];
+  if (!head.warned_stopped && head.timing.mode() != 1 && head.timing.mode() != 2) {
+    fprintf(stderr, "[dc%c] scanout before head enable\n", 'A' + id);
+    head.warned_stopped = true;
   }
-  if (f == *last)
-    return;
-  uint64_t reg = HOST1X_BASE + 0x2100 + 0xF80 + 4 * (sv & 0xFF);
-  mmio_regs[reg] = mmio_regs.get(reg) + (uint32_t)(f - *last);
-  *last = f;
+  if (!head.warned_size && !head.timing.dimensions_valid()) {
+    fprintf(stderr, "[dc%c] zero active dimensions (DISP_ACTIVE %08X)\n",
+            'A' + id, head.timing.active);
+    head.warned_size = true;
+  }
 }
 
 void display_tick(EmuState *s) {
-  static uint64_t last_a = 0, last_b = 0;
-  dcb_frames(s);
-  dc_syncpt_tick(s, DISPLAY_A_BASE, &last_a);
-  dc_syncpt_tick(s, DISPLAY_B_BASE, &last_b);
+  if (s->emu_usec < s->display_deadline_us) return;
+  uint64_t elapsed[2] = {};
+  for (unsigned id = 0; id < 2; ++id) {
+    auto &head = s->dc[id];
+    auto &t = head.timing;
+    uint64_t before = t.frames;
+    t.tick(s->emu_usec);
+    elapsed[id] = t.frames - before;
+    if (!elapsed[id]) continue;
+    dc_check_scanout(s, id);
+    // DC_CMD_CONT_SYNCPT_VSYNC counts even masked frames, including
+    // every frame crossed in one FLOW sleep (panel 9, dock normally 11).
+    if (head.syncpt & (1u << 8)) {
+      uint64_t reg = HOST1X_BASE + 0x3080 + 4 * (head.syncpt & 0xFF);
+      mmio_regs[reg] = mmio_regs.get(reg) + (uint32_t)elapsed[id];
+    }
+    gic_set_spi(73 + id, t.irq());
+    if (t.mode() == 2) head.one_shot_valid = true;
+  }
+  // An unprogrammed panel can supply SNAP images, never GIC interrupts
+  // or host1x syncpoint increments. Explicit STOP has no such fallback.
+  if (s->legacy_snap_us && s->emu_usec >= s->legacy_snap_us) {
+    elapsed[0] = 1 + (s->emu_usec - s->legacy_snap_us) / 16667;
+    s->legacy_snap_us = elapsed[0] < s->snap_paths.size()
+        ? s->legacy_snap_us + 16667 * elapsed[0] : 0;
+  }
+  dc_schedule(s);
+  if (!s->display_frame) return;
+  // A continuous head can render lazily at host refresh unless a snapshot
+  // is due. Non-continuous scanout must hold its pixels until retriggered.
+  for (unsigned id = 0; id < 2; ++id) {
+    uint64_t count = id == 0 ? s->snap_paths.size() : 0;
+    if (s->dc[id].timing.mode() == 2 && !count) count = 1;
+    for (uint64_t n = 0; n < std::min(count, elapsed[id]); ++n)
+      s->display_frame(s, id);
+  }
 }
 
 static void dc_reset(EmuState *state) {
@@ -1819,7 +1834,15 @@ static void dc_reset(EmuState *state) {
   state->dc_programmed = false;
   state->dcb_window_header = 0;
   state->dcb_programmed = false;
-  dcb_int_latch = 0;
+  for (unsigned id = 0; id < 2; ++id) {
+    uint64_t generation = state->dc[id].color.generation;
+    state->dc[id] = EmuState::DisplayHead{};
+    state->dc[id].color.generation = generation + 1;
+    gic_set_spi(73 + id, false);
+  }
+  state->snap_paths.clear();
+  state->legacy_snap_us = 0;
+  dc_schedule(state);
   state->vic_out_addr = 0;
   state->vic_out_xform = 0;
 }
@@ -1845,8 +1868,12 @@ static void dc_log_window(char head, int w, const uint32_t *r) {
 }
 
 uint32_t display_read(EmuState *state, uint64_t addr) {
+  display_tick(state);
   DcHead h = dc_head(state, addr);
+  auto &head = state->dc[h.name == 'B'];
   uint32_t index = (uint32_t)(addr - h.base) / 4;
+  uint32_t value;
+  if (head.color.read(index, value)) return value;
   uint32_t mask, slot;
   if (dc_window_reg(*h.header, index, &mask, &slot)) {
     for (int w = 0; w < 4; w++)
@@ -1856,11 +1883,11 @@ uint32_t display_read(EmuState *state, uint64_t addr) {
   }
   switch (index) {
   case kDcCmdIntStatus:
-    if (h.name == 'B') {
-      dcb_frames(state);
-      return dcb_int_latch;
-    }
-    return kDcIntFrameEndVBlank;
+    // Old panel payloads poll even without enabling interrupts. Keep
+    // this readback quirk out of the interrupt line and the TV head.
+    if (h.name == 'A' && !state->display_diagnostics)
+      return kDcIntFrameEndVBlank;
+    return head.timing.status;
   case kDcCmdStateControl: return 0;
   case kDcCmdWindowHeader: return *h.header;
   default:                 return mmio_regs.get(addr);
@@ -1868,8 +1895,13 @@ uint32_t display_read(EmuState *state, uint64_t addr) {
 }
 
 void display_write(EmuState *state, uint64_t addr, uint32_t val) {
+  // Finish earlier frames before a W1C, a routing change or a new palette.
+  display_tick(state);
   DcHead h = dc_head(state, addr);
+  unsigned id = h.name == 'B';
+  auto &head = state->dc[id];
   uint32_t index = (uint32_t)(addr - h.base) / 4;
+  if (head.color.write(index, val)) return;
   uint32_t mask, slot;
   if (dc_window_reg(*h.header, index, &mask, &slot)) {
     for (int w = 0; w < 4; w++)
@@ -1877,17 +1909,22 @@ void display_write(EmuState *state, uint64_t addr, uint32_t val) {
         h.win[w][slot] = val;
     return;
   }
-  if (h.name == 'B' && index == kDcCmdIntStatus) {
-    dcb_int_latch &= ~val;                       // write 1 to clear
-    dcb_frames(state);
+  if (index == 0x028) {
+    head.syncpt = val;
     return;
   }
-  if (h.name == 'B' && index == 0x032) {
-    static uint32_t last = 0;
-    if (((val >> 5) & 3) != ((last >> 5) & 3))
-      printf("[display] head B %s\n", ((val >> 5) & 3) == 1 ? "running (C_DISPLAY)" :
-             ((val >> 5) & 3) == 0 ? "stopped" : "one-shot");
-    last = val;
+  auto &t = head.timing;
+  unsigned old_mode = t.mode();
+  if (t.write(index, val, state->emu_usec)) {
+    if (index == 0x032 && !id) state->legacy_snap_us = 0;
+    if (old_mode != t.mode()) {
+      head.one_shot_valid = false;
+      printf("[display] head %c %s\n", h.name, t.mode() == 1 ? "running (C_DISPLAY)" :
+             t.mode() == 2 ? "one-shot" : "stopped");
+    }
+    gic_set_spi(73 + id, t.irq());
+    dc_schedule(state);
+    if (index != kDcCmdStateControl) return;
   }
   if (index == kDcCmdWindowHeader) {
     *h.header = val;
@@ -1905,10 +1942,15 @@ void display_write(EmuState *state, uint64_t addr, uint32_t val) {
       for (uint32_t r : kShown)
         changed |= act[r] != asm_[r];
       memcpy(act, asm_, sizeof(state->dc_win_active[w]));
+      // The boot framebuffer path scans out even without a command.
+      // After an explicit STOP, staging a window for a later start is
+      // normal (notably hwtest's dock). Check it at the next frame.
+      if (!t.command_written && (act[dcwin::OPTIONS] & dcwin::WIN_ENABLE))
+        dc_check_scanout(state, id);
       if (changed)
         dc_log_window(h.name, w, act);
     }
-    if (req) {
+    if (req || (val & 1)) { // GENERAL_ACT_REQ can display just the background.
       *h.programmed = true;
       state->display_dirty = true;
     }
@@ -3474,6 +3516,7 @@ static void flow_write(EmuState *state, uint64_t addr, uint32_t val) {
       state->bpmp_slept_us += wake - state->emu_usec; // ACTMON BPMP load
       state->emu_usec = wake;
       bpmp_clock_jumped();
+      display_tick(state);
       return;
     }
     if (ccplex_cpu0_running()) {
@@ -4157,10 +4200,9 @@ static void se_write(EmuState *state, uint64_t addr, uint32_t val) {
 // bdk (vic.c) drives VIC through the Falcon private-register window:
 // VIC(0x1000 + (priv >> 6)) = data. PVIC_FALCON_ADDR supplies the low bits
 // for registers that need them; none of the ones modelled here do. The model
-// keeps what a compose needs - the config struct's address (PRAMBASE), the
-// slots' source surfaces and the target surface - and, on COMPOSE_START,
-// reads the config struct from guest memory and draws the enabled slots
-// into the target with the output flip/transpose. Surfaces are pitch or
+// latches the config struct on BL_CONFIG.PROCESS_CFG_STRUCT_TRIGGER.
+// COMPOSE_START draws the enabled slots into the target with the output
+// flip/transpose. Surfaces are pitch or
 // block linear (BlkKind 1, BlkHeight = log2 GOBs per block). That is what Nyx
 // relies on: its 1280x720 GUI is turned into the panel's 720x1280 portrait
 // framebuffer by a 270-degree VIC rotation (flip X, then transpose).
@@ -4181,12 +4223,16 @@ static void se_write(EmuState *state, uint64_t addr, uint32_t val) {
 static constexpr uint32_t kVicPramBase  = 0x1500; // VIC_SC_PRAMBASE      0x14000
 static constexpr uint32_t kVicSfcBase0  = 0x150C; // VIC_SC_SFC0_BASE_LUMA 0x14300 + n * 0x100
 static constexpr uint32_t kVicTarget    = 0x1880; // VIC_BL_TARGET_BASADR 0x22000
+static constexpr uint32_t kVicConfig    = 0x18A0; // VIC_BL_CONFIG        0x22800
 static constexpr uint32_t kVicCompose   = 0x1400; // VIC_FC_COMPOSE       0x10000
 
 struct VicRegs {
   uint64_t cfg = 0;         // config struct address
   uint64_t sfc[8] = {};     // slot n luma surface
   uint64_t target = 0;      // output surface
+  uint64_t config[0x610 / 8] = {};
+  bool loaded = false;
+  bool warned_missing = false, warned_invalid = false;
 };
 static VicRegs vic;
 
@@ -4215,10 +4261,28 @@ static uint8_t *vic_dram(EmuState *state, uint64_t addr, uint64_t len) {
   return state->dram_low_ptr + (addr - DRAM_BASE);
 }
 
+static bool vic_load_config(EmuState *state) {
+  if (vic.cfg && uc_mem_read(state->uc, vic.cfg, vic.config, sizeof(vic.config)) == UC_ERR_OK)
+    return true;
+  if (state->display_diagnostics && !vic.warned_invalid) {
+    fprintf(stderr, "[vic] configuration unavailable at 0x%08llX\n",
+            (unsigned long long)vic.cfg);
+    vic.warned_invalid = true;
+  }
+  return false;
+}
+
 static void vic_compose(EmuState *state) {
-  uint64_t c[0x610 / 8];
-  if (!vic.cfg || uc_mem_read(state->uc, vic.cfg, c, sizeof(c)) != UC_ERR_OK)
-    return;
+  if (!vic.loaded) {
+    if (state->display_diagnostics && !vic.warned_missing) {
+      fprintf(stderr, "[vic] compose before configuration load\n");
+      vic.warned_missing = true;
+    }
+    // Older payloads just set PRAMBASE. Keep reading their live config
+    // on every compose until the guest actually issues the trigger.
+    if (!vic_load_config(state)) return;
+  }
+  const uint64_t *c = vic.config;
   auto bits = [](uint64_t v, unsigned lo, unsigned n) {
     return (uint32_t)((v >> lo) & ((1ull << n) - 1));
   };
@@ -4328,8 +4392,11 @@ static void vic_compose(EmuState *state) {
 
 static void vic_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t offset = (uint32_t)(addr - VIC_BASE);
-  if (offset == kVicPramBase)
+  if (offset == kVicPramBase) {
     vic.cfg = (uint64_t)val << 8;
+    vic.loaded = false;
+  } else if (offset == kVicConfig && (val & (1u << 2)))
+    vic.loaded = vic_load_config(state);
   else if (offset >= kVicSfcBase0 && offset < kVicSfcBase0 + 8 * 4)
     vic.sfc[(offset - kVicSfcBase0) / 4] = (uint64_t)val << 8;
   else if (offset == kVicTarget)

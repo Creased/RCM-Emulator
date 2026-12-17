@@ -37,7 +37,7 @@
 //
 //     <when> SNAP <file>
 //
-//   writes the next frame the display shows to <file>, raw like last_fb.rgba
+//   writes the next guest panel frame to <file>, raw like last_fb.rgba
 //   (B, G, R, A bytes) with its size in the matching .meta. For screenshots
 //   at a known point of a run: guest time runs faster than the wall clock,
 //   so the once-a-second last_fb.rgba cannot be timed from outside.
@@ -414,7 +414,7 @@ void input_script_tick(EmuState &state) {
       continue;
     }
 
-    // SNAP is one-shot too: hand the file name to the display thread.
+    // Each SNAP consumes a separate guest panel frame, even in one batch.
     if (ev.key == Key::Snap) {
       if (now < ev.at_us)
         break;

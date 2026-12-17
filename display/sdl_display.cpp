@@ -37,6 +37,8 @@ static SDL_Renderer *renderer = nullptr;
 static SDL_Texture *texture = nullptr;
 // The last converted frame (ARGB8888, out_w x out_h), reused across updates.
 static std::vector<uint32_t> g_frame;
+static bool g_upload_pending = false;
+static bool g_snapshot_pending = false;
 static int g_swizzle_override =
     -1; // -1 = Auto, 0 = Pitch Linear, 2 = Block Linear
 
@@ -343,6 +345,16 @@ void draw_window(const Win &w, std::vector<uint32_t> &panel, uint32_t pw = kPane
   }
 }
 
+// Both heads have the same ordering: background, blend, then CMU. Panel
+// rotation is a host view transform and happens after the color pipeline.
+void composite(const DcColor &color, const std::vector<Win> &wins,
+               std::vector<uint32_t> &pixels, uint32_t w, uint32_t h) {
+  pixels.assign((size_t)w * h, color.background());
+  for (const auto &win : wins)
+    draw_window(win, pixels, w, h);
+  color.apply(pixels.data(), pixels.size());
+}
+
 // ---- The TV on the dock ------------------------------------------------------
 //
 // A second window, shown while a dock with video is configured: head B's
@@ -354,6 +366,27 @@ SDL_Renderer *tv_renderer = nullptr;
 SDL_Texture *tv_texture = nullptr;
 uint32_t tv_tex_w = 0, tv_tex_h = 0;
 std::string tv_title;
+std::vector<uint32_t> tv_frame;
+uint32_t tv_width = 0, tv_height = 0;
+
+void compose_tv(EmuState *state, uc_engine *uc) {
+  uint32_t act = state->dc[1].timing.active;
+  tv_width = act & 0x1FFF;
+  tv_height = (act >> 16) & 0x1FFF;
+  if (!tv_width || !tv_height || tv_width > 4096 || tv_height > 4096) {
+    tv_width = tv_height = 0;
+    return;
+  }
+  std::vector<Win> wins;
+  for (int i = 0; i < 4; i++) {
+    Win wn;
+    if (load_window(state, uc, i, state->dcb_win_active[i], -1, wn))
+      wins.push_back(std::move(wn));
+  }
+  std::stable_sort(wins.begin(), wins.end(),
+                   [](const Win &a, const Win &b) { return a.layer > b.layer; });
+  composite(state->dc[1].color, wins, tv_frame, tv_width, tv_height);
+}
 
 void tv_update(EmuState *state, uc_engine *uc) {
   uint8_t k = state->dock_kind.load();
@@ -376,8 +409,11 @@ void tv_update(EmuState *state, uc_engine *uc) {
   SDL_ShowWindow(tv_window);
   TvState t;
   dock_tv_state(state, &t);
-  uint32_t act = mmio_bus_read(state, 0x54240000 + 0x409 * 4, 4);
-  uint32_t w = act & 0x1FFF, h = (act >> 16) & 0x1FFF;
+  // One-shot frames were latched on the guest clock. Continuous frames
+  // need only be composed when there is a working link and a host refresh.
+  if (t.video && state->dc[1].timing.mode() == 1)
+    compose_tv(state, uc);
+  uint32_t w = tv_width, h = tv_height;
   char title[256];
   if (t.video && w && h)
     snprintf(title, sizeof(title), "TV (dock HDMI) - %ux%u, %s", w, h, t.status);
@@ -392,17 +428,6 @@ void tv_update(EmuState *state, uc_engine *uc) {
   SDL_SetRenderDrawColor(tv_renderer, 8, 8, 24, 255);
   SDL_RenderClear(tv_renderer);
   if (t.video && w && h && w <= 4096 && h <= 4096) {
-    std::vector<uint32_t> pic((size_t)w * h, 0xFF000000u);
-    std::vector<Win> wins;
-    for (int i = 0; i < 4; i++) {
-      Win wn;
-      if (load_window(state, uc, i, state->dcb_win_active[i], -1, wn))
-        wins.push_back(std::move(wn));
-    }
-    std::stable_sort(wins.begin(), wins.end(),
-                     [](const Win &a, const Win &b) { return a.layer > b.layer; });
-    for (const Win &wn : wins)
-      draw_window(wn, pic, w, h);
     if (!tv_texture || tv_tex_w != w || tv_tex_h != h) {
       if (tv_texture)
         SDL_DestroyTexture(tv_texture);
@@ -412,7 +437,7 @@ void tv_update(EmuState *state, uc_engine *uc) {
       tv_tex_h = h;
     }
     if (tv_texture) {
-      SDL_UpdateTexture(tv_texture, nullptr, pic.data(), (int)(w * 4));
+      SDL_UpdateTexture(tv_texture, nullptr, tv_frame.data(), (int)(w * 4));
       SDL_RenderCopy(tv_renderer, tv_texture, nullptr, nullptr);
     }
     if (const char *snap = getenv("RCM_EMU_TV_SNAP")) {
@@ -422,7 +447,7 @@ void tv_update(EmuState *state, uc_engine *uc) {
         if (FILE *f = fopen(snap, "wb")) {
           fwrite(&w, 4, 1, f);
           fwrite(&h, 4, 1, f);
-          fwrite(pic.data(), 4, pic.size(), f);
+          fwrite(tv_frame.data(), 4, tv_frame.size(), f);
           fclose(f);
         }
       }
@@ -431,13 +456,7 @@ void tv_update(EmuState *state, uc_engine *uc) {
   SDL_RenderPresent(tv_renderer);
 }
 
-} // namespace
-
-void sdl_display_update(EmuState *state, uc_engine *uc) {
-  tv_update(state, uc);
-  if (!renderer)
-    return;
-
+void compose_panel(EmuState *state, uc_engine *uc) {
   // The windows on show, bottom first. Until the payload programs the DC,
   // the emulator's own framebuffer stands in as window A.
   std::vector<Win> wins;
@@ -492,19 +511,6 @@ void sdl_display_update(EmuState *state, uc_engine *uc) {
   state->last_out_w.store(out_w);
   state->last_out_h.store(out_h);
 
-  static uint32_t last_w = 0, last_h = 0;
-  if (!texture || out_w != last_w || out_h != last_h) {
-    if (texture)
-      SDL_DestroyTexture(texture);
-    // ARGB8888 matches the B8G8R8A8 bytes of a Tegra surface on a
-    // little-endian host.
-    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
-                                SDL_TEXTUREACCESS_STREAMING, out_w, out_h);
-    last_w = out_w;
-    last_h = out_h;
-    SDL_SetWindowSize(window, out_w, out_h);
-  }
-
   // Skip the rebuild and the texture upload when neither the surfaces' bytes
   // nor the way they are laid out changed since the last frame - the common
   // case for a payload sitting on a menu or waiting on hardware.
@@ -518,16 +524,17 @@ void sdl_display_update(EmuState *state, uc_engine *uc) {
     where.push_back((uint64_t)(uint32_t)w.x << 32 | (uint32_t)w.y);
   }
   static std::vector<uint64_t> last_shape, last_where;
+  static uint64_t last_color = 0;
+  const auto &color = state->dc[0].color;
   static std::vector<uint8_t> last_bytes;
   size_t total = 0;
   for (const Win &w : wins)
     total += w.len;
-  bool same = shape == last_shape && where == last_where &&
+  bool same = color.generation == last_color && shape == last_shape && where == last_where &&
               last_bytes.size() == total;
   for (size_t i = 0, pos = 0; same && i < wins.size(); pos += wins[i++].len)
     same = memcmp(last_bytes.data() + pos, wins[i].mem, wins[i].len) == 0;
 
-  static bool snapshot_pending = true;
   if (!same) {
     // Log layout changes, but not moves: bdk slides its log window in.
     if (shape != last_shape)
@@ -535,18 +542,17 @@ void sdl_display_update(EmuState *state, uc_engine *uc) {
              wins.size(), out_w, out_h, rot, state->last_auto_rot.load());
     last_shape = shape;
     last_where = where;
+    last_color = color.generation;
     last_bytes.resize(total);
     size_t pos = 0;
     for (const Win &w : wins) {
       memcpy(last_bytes.data() + pos, w.mem, w.len);
       pos += w.len;
     }
-    snapshot_pending = true;
+    g_snapshot_pending = true;
 
     static std::vector<uint32_t> panel;
-    panel.assign((size_t)kPanelW * kPanelH, 0xFF000000u); // black background
-    for (const Win &w : wins)
-      draw_window(w, panel);
+    composite(color, wins, panel, kPanelW, kPanelH);
 
     // Turn the panel picture for the view: a panel pixel (sx, sy) of the
     // W x H picture lands at
@@ -565,12 +571,22 @@ void sdl_display_update(EmuState *state, uc_engine *uc) {
         g_frame[(size_t)dy * out_w + dx] = row[sx];
       }
     }
-    SDL_UpdateTexture(texture, nullptr, g_frame.data(), out_w * 4);
+    g_upload_pending = true;
   }
+}
 
-  // Snapshots the input script asked for, from this frame.
-  std::string snap;
-  while (!g_frame.empty() && state->snap_take(&snap)) {
+} // namespace
+
+void sdl_display_frame(EmuState *state, unsigned head) {
+  if (head == 1) {
+    compose_tv(state, state->uc);
+    return;
+  }
+  compose_panel(state, state->uc);
+  if (!state->snap_paths.empty()) {
+    std::string snap = std::move(state->snap_paths.front());
+    state->snap_paths.pop_front();
+    uint32_t out_w = state->last_out_w.load(), out_h = state->last_out_h.load();
     if (FILE *f = fopen(snap.c_str(), "wb")) {
       fwrite(g_frame.data(), 1, g_frame.size() * 4, f);
       fclose(f);
@@ -584,16 +600,43 @@ void sdl_display_update(EmuState *state, uc_engine *uc) {
       }
       printf("[snap] %s (%ux%u)\n", snap.c_str(), out_w, out_h);
       fflush(stdout);
+    } else {
+      fprintf(stderr, "[snap] cannot write %s\n", snap.c_str());
     }
+  }
+}
+
+void sdl_display_update(EmuState *state, uc_engine *uc) {
+  tv_update(state, uc);
+  if (!renderer) return;
+  const auto &timing = state->dc[0].timing;
+  if (!timing.command_written || timing.mode() == 1)
+    compose_panel(state, uc);
+  if (g_frame.empty()) return;
+  uint32_t out_w = state->last_out_w.load(), out_h = state->last_out_h.load();
+  static uint32_t last_w = 0, last_h = 0;
+  if (!texture || out_w != last_w || out_h != last_h) {
+    if (texture)
+      SDL_DestroyTexture(texture);
+    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                SDL_TEXTUREACCESS_STREAMING, out_w, out_h);
+    last_w = out_w;
+    last_h = out_h;
+    SDL_SetWindowSize(window, out_w, out_h);
+    g_upload_pending = true;
+  }
+  if (g_upload_pending && texture) {
+    SDL_UpdateTexture(texture, nullptr, g_frame.data(), out_w * 4);
+    g_upload_pending = false;
   }
 
   // Snapshot for PNG conversion - at most once a second (~60 frames), and
   // only when the frame has changed since the last one written, so an idle
   // payload does not rewrite a 3.5 MB file every second.
   static int snap_counter = 0;
-  if (++snap_counter >= 60 && snapshot_pending && !g_frame.empty()) {
+  if (++snap_counter >= 60 && g_snapshot_pending) {
     snap_counter = 0;
-    snapshot_pending = false;
+    g_snapshot_pending = false;
     FILE *f = fopen("last_fb.rgba", "wb");
     if (f) {
       fwrite(g_frame.data(), 1, g_frame.size() * 4, f);

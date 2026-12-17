@@ -74,7 +74,7 @@ WIN_CXXFLAGS = -Wall -g -O2 -std=c++17 -MMD -MP -I. -I$(IMGUI_DIR)              
 WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -limm32 -lole32 -loleaut32 -lversion -lsetupapi -lcfgmgr32            -lcomdlg32 -lgdi32 -lrpcrt4 -lws2_32 -luuid -lshell32 -ladvapi32 -luser32
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
-.PHONY: all clean windows test
+.PHONY: all clean windows test test-display
 
 all: $(OUTPUT)
 
@@ -138,6 +138,15 @@ tests/usb/payload_%.bin: tests/usb/payload.c tests/usb/link.ld
 DISPLAY_SCENARIOS = 1 2 3 4 5 6
 DISPLAY_CASES = $(DISPLAY_SCENARIOS) $(addprefix portable_,$(DISPLAY_SCENARIOS)) cpu_4 cpu_5
 DISPLAY_PAYLOADS = $(DISPLAY_CASES:%=tests/display/payload_%.bin)
+DISPLAY_P2 = tests/display/p2_1.bin tests/display/p2_2.bin tests/display/p2_3.bin
+DISPLAY_HOST = tests/display/timing tests/display/color
+
+tests/display/p2_%.bin: tests/display/p2.c tests/display/link.ld
+	$(TEST_CC) $(TEST_CFLAGS) -DSCENARIO=$* -T tests/display/link.ld -o $(@:.bin=.elf) $<
+	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
+
+$(DISPLAY_HOST): tests/display/%: tests/display/%.cpp t210/dc_%.o t210/dc_%.h
+	$(CXX) $(CXXFLAGS) -o $@ $< t210/dc_$*.o
 
 tests/display/payload_portable_%.bin: DISPLAY_FLAGS = -DPORTABLE
 tests/display/payload_cpu_%.bin: DISPLAY_FLAGS = -DPORTABLE -DCPU_TILED
@@ -146,13 +155,18 @@ tests/display/payload_%.bin: tests/display/payload.c tests/display/link.ld
 	    -T tests/display/link.ld -o tests/display/payload_$*.elf $<
 	$(TEST_OBJCOPY) -O binary tests/display/payload_$*.elf $@
 
-test: $(OUTPUT) tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) $(DISPLAY_PAYLOADS) tests/joycon/payload.bin tests/joycon/transport
+test-display: $(OUTPUT) $(DISPLAY_PAYLOADS) $(DISPLAY_P2) $(DISPLAY_HOST)
+	./tests/display/timing
+	./tests/display/color
+	sh tests/display/p2.sh ./$(OUTPUT) tests/display
+	sh tests/display/run.sh ./$(OUTPUT) tests/display
+
+test: test-display tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
 	sh tests/se/run.sh ./$(OUTPUT) tests/se/payload.bin
 	sh tests/usb/run.sh ./$(OUTPUT) tests/usb
-	sh tests/display/run.sh ./$(OUTPUT) tests/display
 	./tests/joycon/transport
 	sh tests/joycon/run.sh ./$(OUTPUT) tests/joycon/payload.bin
 
@@ -165,4 +179,5 @@ clean:
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \
 	      tests/usb/payload_*.elf tests/usb/payload_*.bin tests/usb/out_*.log \
 	      tests/display/payload_*.elf tests/display/payload_*.bin \
+	      $(DISPLAY_P2) $(DISPLAY_P2:.bin=.elf) $(DISPLAY_HOST) $(DISPLAY_HOST:%=%.d) tests/display/out_p2.log \
 	      $(WIN_OUT) $(WIN_OBJS) $(WIN_OBJS:.o=.d)

@@ -16,6 +16,8 @@
  */
 
 #include <unicorn/unicorn.h>
+#include "t210/dc_color.h"
+#include "t210/dc_timing.h"
 #include "t210/joycon_rail.h"
 
 // Bluetooth radio behaviour, selected by `[bluetooth] radio=` in rcm_emu.ini
@@ -258,26 +260,30 @@ struct EmuState {
       return true;
     }
 
-    // Framebuffer snapshots asked for by the input script (SNAP), written by
-    // the display thread from the next frame it shows. CPU thread produces,
-    // display thread consumes. A spin lock, not std::mutex: the Windows
-    // build's MinGW uses the win32 thread model, which has none.
-    std::atomic<bool>        snap_busy{false};
-    std::vector<std::string> snap_paths;
+    // Both CPUs, script events and scanout run on the emulation thread.
+    // Latch one-shot pictures and requested frames at the guest boundary.
+    // SDL presentation is paced separately by the host clock.
+    struct DisplayHead {
+        DcTiming timing;
+        DcColor color;
+        uint32_t syncpt = 0;
+        bool warned_stopped = false, warned_size = false;
+        bool one_shot_valid = false;
+    } dc[2];
+    bool display_diagnostics = false;
+    uint64_t display_deadline_us = UINT64_MAX;
+    void (*display_frame)(EmuState *, unsigned head) = nullptr;
+    std::deque<std::string> snap_paths;
+    uint64_t legacy_snap_us = 0;
     void snap_request(const std::string &path) {
-      while (snap_busy.exchange(true, std::memory_order_acquire)) {}
-      snap_paths.push_back(path);
-      snap_busy.store(false, std::memory_order_release);
-    }
-    bool snap_take(std::string *path) {
-      while (snap_busy.exchange(true, std::memory_order_acquire)) {}
-      bool got = !snap_paths.empty();
-      if (got) {
-        *path = snap_paths.front();
-        snap_paths.erase(snap_paths.begin());
-      }
-      snap_busy.store(false, std::memory_order_release);
-      return got;
+        // A payload that only draws in the boot framebuffer may never
+        // write DISPLAY_COMMAND. Give it a virtual 60 Hz panel clock.
+        if (snap_paths.empty() && !dc[0].timing.command_written) {
+            legacy_snap_us = (emu_usec / 16667 + 1) * 16667;
+            if (legacy_snap_us < display_deadline_us)
+                display_deadline_us = legacy_snap_us;
+        }
+        snap_paths.push_back(path);
     }
     // last_rot mirrors the rotation last applied by sdl_display_update.
     // Read from the SDL event handler to invert the display→window transform.

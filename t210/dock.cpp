@@ -1216,7 +1216,7 @@ void dock_tv_state(EmuState *state, TvState *t) {
              owner, proto);
   else if (!(car(0x010) & (1u << 26)) || (car(0x004) & (1u << 26)))
     snprintf(t->status, sizeof(t->status), "display head B not clocked or in reset");
-  else if (((cmd >> 5) & 3) != 1)
+  else if (((cmd >> 5) & 3) != 1 && !state->dc[1].one_shot_valid)
     snprintf(t->status, sizeof(t->status), "display head B stopped (DISPLAY_COMMAND %08X)", cmd);
   else if (!(winopt & (1u << 26)))
     snprintf(t->status, sizeof(t->status), "head B does not feed SOR1 (DISP_WIN_OPTIONS %08X)", winopt);

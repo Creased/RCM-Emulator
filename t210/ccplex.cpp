@@ -504,12 +504,16 @@ void hook_block(uc_engine *uc, uint64_t address, uint32_t size, void *) {
     m.wfe_next = false;
     if (!gic_irq_pending()) {
       uint64_t wake = std::min(m.target_ns, next_timer_ns());
+      if (g_state->display_deadline_us <= wake / 1000)
+        wake = g_state->display_deadline_us * 1000;
       if (wake > m.ns)
         m.ns = wake;
     }
   }
   timers_update();
   g_state->emu_usec = m.ns / 1000;
+  if (g_state->emu_usec >= g_state->display_deadline_us)
+    display_tick(g_state);
   if (m.ns >= m.target_ns || m.kill_pending) {
     uc_emu_stop(uc);
     return;

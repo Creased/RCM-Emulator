@@ -2,6 +2,8 @@
 rcm_emu
 rcm_emu.exe
 tests/joycon/transport
+tests/display/color
+tests/display/timing
 *.o
 *.d
 *.elf
