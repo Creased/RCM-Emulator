@@ -458,6 +458,21 @@ bool btpeer_command(EmuState *s, uint16_t op, const uint8_t *p, uint32_t n) {
     later(s, 500, cmd_complete(op, r));
     return true;
   }
+  // The live link's reads (hwtest gui_bt.c _link_poll). The values are this
+  // model's, not measured: RSSI 3 dB below the golden range, link quality
+  // 230 of 255, +4 dBm transmit power, no failed contacts. Another handle,
+  // or no link, is Unknown Connection Identifier (0x02), as the spec has it.
+  case 0x1405: case 0x1403: case 0x0C2D: case 0x1401: {
+    uint16_t h = n >= 2 ? (uint16_t)((p[0] | p[1] << 8) & 0x0FFF) : 0xFFFF;
+    std::vector<uint8_t> r = {(uint8_t)(st.conn >= 0 && h == kHandle ? 0x00 : 0x02),
+                              (uint8_t)h, (uint8_t)(h >> 8)};
+    if (op == 0x1405)      r.push_back((uint8_t)(int8_t)-3);
+    else if (op == 0x1403) r.push_back(230);
+    else if (op == 0x0C2D) r.push_back(4);
+    else                   { r.push_back(0); r.push_back(0); }
+    later(s, 500, cmd_complete(op, r));
+    return true;
+  }
   default:
     return false;
   }
