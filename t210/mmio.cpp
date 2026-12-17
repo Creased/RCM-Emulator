@@ -425,12 +425,24 @@ static void gpio_h_update(EmuState *state) {
   pcie_wl_reg_on(state, (driven & (1u << 1)) != 0);
 }
 
+static constexpr uint32_t PX6 = 1u << 6;
+
+void bpmp_sample_gpio(EmuState *state, bool clear) {
+  // Port X in bank 6, PX6 configured for GPIO input with INT_ENB set.
+  bool enabled = gpio_reg(GPIO_BASE + 0x50C) & ~gpio_reg(GPIO_BASE + 0x51C) &
+                 gpio_reg(GPIO_BASE + 0x55C) & PX6;
+  state->bpmp_events.gpio_sample(state->btn_vol_up, enabled,
+                                  gpio_reg(GPIO_BASE + 0x56C), clear);
+}
+
 uint32_t gpio_read(EmuState *state, uint64_t addr) {
   uint32_t offset = (uint32_t)(addr - GPIO_BASE);
 
   // hekate reads buttons via btn_read() which accesses GPIO port X
-  // Port X is in Bank 6. Offset for Port X starts at 0x530.
-  // CNF=0x530, OE=0x534, OUT=0x538, IN=0x53C.
+  if (offset == 0x54C || offset == 0x5CC) // INT_STA
+    return state->bpmp_events.gpio_pending() ? PX6 : 0;
+  if (offset == 0x55C || offset == 0x56C || offset == 0x5DC || offset == 0x5EC)
+    return gpio_reg(addr & ~uint64_t(0x80)); // INT_ENB, INT_LVL and aliases
   if (offset == 0x53C) {
     uint32_t val = 0xFF; // All pins high (buttons not pressed, active low)
     if (state->btn_vol_up)
@@ -583,7 +595,8 @@ void gpio_write(EmuState *state, uint64_t addr, uint32_t val) {
   // masked aliases never moved the pin at all: the Bluetooth probe writes
   // port H that way and nothing else, so PH4/BT_REG_ON never went high and
   // the probe reported "write did not latch".
-  if (offset < 0x800 && bank_off >= 0x80 && bank_off < 0xB0) {
+  if ((offset < 0x800 && bank_off >= 0x80 && bank_off < 0xB0) ||
+      offset == 0x5DC || offset == 0x5EC) {
     uint64_t plain = addr - 0x80;
     uint32_t mask  = (val >> 8) & 0xFF;
     uint32_t cur   = mmio_regs.get(plain);
@@ -604,6 +617,11 @@ void gpio_write(EmuState *state, uint64_t addr, uint32_t val) {
   // Port V (bank 5, port 1): PV5 drives the PD controller's reset, high =
   // held. Only once it is a GPIO output: as the SFIO it rests low.
   if (offset >= 0x500 && offset < 0x600) {
+    if ((offset & 0xF) == 0xC) {
+      bool clear = (offset == 0x57C && (val & PX6)) ||
+                   (offset == 0x5CC && (val & (val >> 8) & PX6));
+      bpmp_sample_gpio(state, clear);
+    }
     uint32_t cnf = mmio_regs.get(GPIO_BASE + 0x504), oe = mmio_regs.get(GPIO_BASE + 0x514);
     uint32_t out = mmio_regs.get(GPIO_BASE + 0x524);
     bm92_reset_line(state, (cnf & oe & out & (1u << 5)) != 0);
@@ -3091,7 +3109,7 @@ void pmc_secure_scratch_write(unsigned n, uint32_t value) {
 
 void pmc_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t offset = (uint32_t)(addr - PMC_BASE);
-  if (offset < PMC_SIZE)
+  if (offset < PMC_SIZE && offset != 0x1B4) // RST_STATUS is hardware-owned.
     pmc_regs[offset / 4] = val;
   switch (offset) {
   case 0x00:
@@ -3101,6 +3119,7 @@ void pmc_write(EmuState *state, uint64_t addr, uint32_t val) {
     if (val & (1u << 4)) {
       printf("[emu] PMC MAIN_RST written - rebooting payload\n");
       fflush(stdout);
+      pmc_regs[0x1B4 / 4] = 3; // PMC_RST_STATUS_SW_MAIN
       request_reboot(state, false);
     }
     break;
@@ -3155,50 +3174,32 @@ static constexpr uint32_t RAM_REPAIR_STS = 1u << 1;
 static constexpr uint32_t RAM_REPAIR_RESET = 1u << 2;   // BYPASS_EN
 static uint32_t flow_ram_repair = RAM_REPAIR_RESET;
 
-// ---- 1 MHz timers TMR0..TMR9 ----------------------------------------------
-//
-// Only what a halted BPMP needs: bdk's timer_usleep() arms TMR8 and stops
-// the core with FLOW_MODE_STOP_UNTIL_IRQ until it fires. PTV (TRM 8.7.1):
-// bit 31 EN, bit 30 PER (periodic), 28:0 the count, in an n+1 scheme.
-static const uint16_t kTmrPtv[10] = {0x88, 0x00, 0x08, 0x50, 0x58,
-                                     0x60, 0x68, 0x70, 0x78, 0x80}; // TMR0..9
-static uint64_t tmr_armed_us[10];
-static constexpr uint32_t TMR_EN = 1u << 31, TMR_PER = 1u << 30;
+// The block hook, FLOW time jumps and the parked CPU0 loop all service
+// the same deadlines. Only the emulator's existing reset path reloads IRAM.
+void bpmp_tick(EmuState *state) {
+  if (state->emu_usec < state->bpmp_events.deadline()) return;
+  int wdt = state->bpmp_events.tick(state->emu_usec);
+  if (wdt >= 0 && !state->reboot_requested) {
+    pmc_regs[0x1B4 / 4] = 1; // PMC_RST_STATUS_WATCHDOG
+    printf("[watchdog] WDT%d expired at %llu us, requesting SoC reset\n",
+           wdt, (unsigned long long)state->emu_usec);
+    request_reboot(state, false);
+  }
+}
+
+static bool bpmp_timer_reg(uint32_t off) {
+  return off < 0x10 || (off >= 0x50 && off < 0x90) ||
+         (off >= 0x100 && off < 0x1A0);
+}
 
 static void tmr_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t off = (uint32_t)(addr - TMR_BASE);
-  if (off >= 0x90 && off < 0xB0)          // TMR10..13: CPU clock event timers
+  if (off >= 0x90 && off < 0xB0) { // TMR10..13 remain CPU0 clock events.
     ccplex_tmr_write(off, val);
-  for (int t = 0; t < 10; t++)
-    if (off == kTmrPtv[t] && (val & TMR_EN))
-      tmr_armed_us[t] = state->emu_usec;
-}
-
-// The first armed timer to fire: its expiry time. One-shot timers disarm,
-// periodic ones re-arm from their expiry.
-static bool tmr_fire_next(EmuState *state, uint64_t *when) {
-  int best = -1;
-  uint64_t best_at = 0;
-  for (int t = 0; t < 10; t++) {
-    uint32_t ptv = mmio_regs.get(TMR_BASE + kTmrPtv[t]);
-    if (!(ptv & TMR_EN))
-      continue;
-    uint64_t at = tmr_armed_us[t] + (ptv & 0x1FFFFFFF) + 1;
-    if (best < 0 || at < best_at) {
-      best = t;
-      best_at = at;
-    }
+  } else if (bpmp_timer_reg(off)) {
+    bpmp_tick(state);
+    state->bpmp_events.timer_write(off, val, state->emu_usec);
   }
-  if (best < 0)
-    return false;
-  uint64_t addr = TMR_BASE + kTmrPtv[best];
-  uint32_t ptv = mmio_regs.get(addr);
-  if (ptv & TMR_PER)
-    tmr_armed_us[best] = best_at;
-  else
-    mmio_regs[addr] = ptv & ~TMR_EN;
-  *when = best_at > state->emu_usec ? best_at : state->emu_usec;
-  return true;
 }
 
 static uint32_t flow_read(EmuState *state, uint64_t addr) {
@@ -3239,52 +3240,40 @@ static void flow_write(EmuState *state, uint64_t addr, uint32_t val) {
     return;
   }
   if (offset == 0x04) {
-    // HALT_COP_EVENTS: MODE in 31:29 (TRM 17.2.2).
-    //   0 NONE, 1 RUN_AND_INT       - no halt at all
-    //   2/3 WAITEVENT(_AND_INT)     - stop until an event source fires
-    //   4/5 STOP_UNTIL_IRQ(_AND_INT), 6 STOP_UNTIL_EVENT_AND_IRQ
-    // Three different things arrive here:
-    //
-    //  1. bpmp_usleep() / bpmp_msleep() park the BPMP with a TIMER event
-    //     source (HALT_USEC / HALT_MSEC / HALT_SEC) plus a delay count, to
-    //     sleep with the core clock-gated. The timer event wakes the core
-    //     and execution continues.
-    //  2. timer_usleep() arms TMR8 and waits in STOP_UNTIL_IRQ for its
-    //     interrupt, the only interrupt source modelled here.
-    //  3. bpmp_halt() writes WAITEVENT | JTAG with no timer source and is
-    //     followed by `while(true);`. That one really is "payload done"
-    //     (power-off / reboot / fatal) - unless CPU0 is still running, as
-    //     after fusee's or hekate's L4T handoff, which then carries on
-    //     alone.
+    // HALT_COP_EVENTS: NONE and RUN_AND_INT never park the BPMP.
     uint32_t mode = val >> 29;
-    if (mode <= 1)
+    if (mode <= 1 || g_bus_master != BUS_BPMP)
       return;
     if (state->reboot_requested) {
-      // power_set_state() halts right after writing MAIN_RST or SFT_RST:
-      // the reset is on its way, so this is not the end of the run.
-      if (g_bus_master == BUS_BPMP)
-        uc_emu_stop(state->uc);
+      uc_emu_stop(state->uc);
       return;
     }
-    uint64_t wake = 0;
-    if (val & HALT_TIMED) {
-      // Advance the emulated microsecond counter by the requested delay so
-      // TIMERUS-based delta loops observe the time actually passing, then
-      // let the CPU run on.
-      uint32_t delay = val & 0xFF;
-      wake = state->emu_usec +
-             ((val & HALT_USEC)   ? (uint64_t)delay
-              : (val & HALT_MSEC) ? (uint64_t)delay * 1000ULL
-                                  : (uint64_t)delay * 1000000ULL);
-    } else if (mode >= 4 && !tmr_fire_next(state, &wake)) {
-      wake = 0;
+
+    // STOP_UNTIL_IRQ listens to the COP IRQ line. WAITEVENT only listens
+    // when HALT_LIC_IRQ is selected, independently of the ARM CPSR.I bit.
+    bool lic = val & (1u << 11);
+    bool irq = mode >= 4 || lic;
+    uint64_t until = UINT64_MAX;
+    if ((mode & 2) && (val & HALT_TIMED)) {
+      uint64_t unit = val & HALT_USEC ? 1 : val & HALT_MSEC ? 1000 : 1000000;
+      until = state->emu_usec + (val & 0xFF) * unit;
     }
-    if (wake) {
-      state->bpmp_slept_us += wake - state->emu_usec; // ACTMON BPMP load
-      state->emu_usec = wake;
-      bpmp_clock_jumped();
-      display_tick(state);
+    if ((mode != 6 && irq) || lic || until != UINT64_MAX) {
+      // STOP_UNTIL_EVENT_AND_IRQ needs both conditions. LIC_IRQ can
+      // satisfy the event condition itself when selected.
+      if (mode == 6) {
+        if (!lic && until != UINT64_MAX) bpmp_sleep(state, until, false);
+        until = UINT64_MAX;
+      }
+      bpmp_sleep(state, until, irq);
       return;
+    }
+
+    // WAITEVENT | JTAG at a payload handoff. A watchdog can still reset
+    // the SoC while the BPMP is parked with no CPU0 to keep time for it.
+    if (!ccplex_cpu0_running() && state->bpmp_events.wake_deadline(false) != UINT64_MAX) {
+      bpmp_sleep(state, UINT64_MAX, false);
+      if (state->reboot_requested || !state->running) return;
     }
     if (ccplex_cpu0_running()) {
       printf("[flow] BPMP halted for good (val=0x%08X); CPU0 runs on\n", val);
@@ -4688,12 +4677,21 @@ uint32_t mmio_bus_read(EmuState *state, uint64_t address, unsigned size) {
     display_tick(state);
     return mmio_regs.get(address);
   }
+  if (address >= ICTLR_BASE && address < ICTLR_BASE + ICTLR_SIZE)
+    return state->bpmp_events.read_ictlr(address - ICTLR_BASE);
+  if (address == EXCP_VEC_BASE + 0x218)
+    return state->bpmp_events.vector;
+  if (address == EXCP_VEC_BASE + 0x220) {
+    int irq = state->bpmp_events.irq();
+    return irq < 0 ? 0x80 : irq; // EVP_COP_IRQ_STS, lowest active ID
+  }
   if (address >= TMR_BASE && address < TMR_BASE + TMR_SIZE) {
-    // TIMERUS_CNTR_1US. The rest of the timer block reads 0. The BPMP's
-    // reads go through the clock's poll pacing; CPU0 has its own clock.
+    // TIMERUS_CNTR_1US reads use BPMP poll pacing or CPU0's own clock.
     uint32_t off = (uint32_t)(address - TMR_BASE);
     if (off == 0x14)                  // TIMERUS_USEC_CFG, reset 0x0000000C
       return mmio_regs.get(address, 0x0000000C);
+    if (bpmp_timer_reg(off))
+      return state->bpmp_events.timer_read(off, state->emu_usec);
     if (off != 0x10)
       return mmio_regs.get(address);
     return g_bus_master == BUS_BPMP ? bpmp_timerus_read(state)
@@ -4877,7 +4875,11 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
   uint32_t val = (uint32_t)value;
   mmio_regs[address] = val; // read-back cache for the simple registers
 
-  if (address >= TMR_BASE && address < TMR_BASE + TMR_SIZE) {
+  if (address >= ICTLR_BASE && address < ICTLR_BASE + ICTLR_SIZE) {
+    state->bpmp_events.write_ictlr(address - ICTLR_BASE, val);
+  } else if (address == EXCP_VEC_BASE + 0x218) {
+    state->bpmp_events.vector = val & ~3u;
+  } else if (address >= TMR_BASE && address < TMR_BASE + TMR_SIZE) {
     tmr_write(state, address, val);
   } else if (address >= GPIO_BASE && address < GPIO_BASE + GPIO_SIZE) {
     gpio_write(state, address, val);
@@ -5037,6 +5039,7 @@ const struct {
   uint64_t size;
 } kRegions[] = {
     {CLK_RST_BASE, CLK_RST_SIZE},
+    {ICTLR_BASE, ICTLR_SIZE},
     {TMR_BASE, TMR_SIZE},
     {GPIO_BASE, GPIO_SIZE},
     {PINMUX_BASE, PINMUX_SIZE},
@@ -5239,7 +5242,8 @@ void mmio_soft_reset(EmuState *state, bool power_cycle) {
   rtc_shadow_seconds = 0;
 
   flow_ram_repair = RAM_REPAIR_RESET;
-  memset(tmr_armed_us, 0, sizeof(tmr_armed_us));
+  state->bpmp_events = BpmpEvents{};
+  state->gpio_input_us = UINT64_MAX;
   car_banks = CarBanks();
   g_fuse_ctrl_addr = 0;
   emc = EmcState();

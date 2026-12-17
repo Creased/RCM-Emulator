@@ -42,6 +42,10 @@ bool mmio_map_page(uc_engine *uc, EmuState *state, uint64_t page);
 // Both display clocks, interrupt latches, host1x syncpoints and scanout.
 void display_tick(EmuState *state);
 
+// Sample VOL+ after an input change and service BPMP deadlines in guest time.
+void bpmp_sample_gpio(EmuState *state, bool clear = false);
+void bpmp_tick(EmuState *state);
+
 // The shared dispatch both engines' MMIO callbacks funnel into. `size` is the
 // access width in bytes (1, 2 or 4).
 uint32_t mmio_bus_read(EmuState *state, uint64_t addr, unsigned size);

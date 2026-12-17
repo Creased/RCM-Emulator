@@ -42,6 +42,10 @@ constexpr uint64_t IPL_HEAP_SIZE  = 0x02000000; // 32MB
 constexpr uint64_t CLK_RST_BASE = 0x60006000;
 constexpr uint64_t CLK_RST_SIZE = 0x1000;
 
+// Legacy interrupt controller (six banks of 32 sources).
+constexpr uint64_t ICTLR_BASE = 0x60004000;
+constexpr uint64_t ICTLR_SIZE = 0x600;
+
 // Timer (TMR)
 constexpr uint64_t TMR_BASE = 0x60005000;
 constexpr uint64_t TMR_SIZE = 0x1000;

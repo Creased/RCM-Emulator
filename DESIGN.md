@@ -652,13 +652,33 @@ and a `qemu-io` write lands in the SD image.
   instructions (see [Determinism](#determinism-and-the-auto-script-flag)), so
   timing is identical across runs. The auto-script feature relies on this.
   RTC SECONDS counts and is writable, and a MILLI_SECONDS read snapshots it
-  into SHADOW_SECONDS. TMR0..9 record when they were armed, so bdk's
-  `timer_usleep()` - TMR8 plus `FLOW_MODE_STOP_UNTIL_IRQ` - sleeps to the
-  timer's expiry.
-- **Flow controller.** `HALT_COP_EVENTS` MODE 0/1 do not halt; a timed
-  WAITEVENT advances the clock; STOP_UNTIL_IRQ wakes on the first armed
-  timer; an untimed halt ends the run - unless CPU0 is running, in which case
-  the BPMP stays parked and CPU0 runs on (fusee's and hekate's L4T handoff).
+  into SHADOW_SECONDS. [TMR0–9](t210/bpmp_events.cpp) use 64-bit deadlines
+  with a period of PTV[28:0] + 1 microseconds. The timer line stays pending
+  until a write of bit 30 to PCR. Multiple periods can elapse during a sleep
+  without losing the reload phase. TMR10–13 remain CPU0 clock events.
+- **Legacy interrupts.** Each of six ICTLR banks combines device levels
+  and forced interrupts. The COP enable mask and class select normal IRQs.
+  `EVP_COP_IRQ_STS` reports the lowest active ID. PX6 on GPIO6 supports
+  rising, falling, either-edge and level sensing. A held level reasserts on
+  `INT_CLR`. Masking the source at ICTLR leaves its device latch intact.
+- **Flow controller.** `STOP_UNTIL_IRQ` waits for an enabled COP interrupt.
+  A timed `WAITEVENT` also accepts an IRQ if `HALT_LIC_IRQ` is set. A
+  combined event-and-IRQ wait requires both conditions. While waiting, the
+  emulator advances guest time inside the HALT write. Restarting Unicorn
+  inside that MMIO callback could replay earlier stores in the same block.
+  The untimed JTAG handoff still parks the BPMP while CPU0 runs on.
+- **ARM IRQ entry.** Hekate's `timer_usleep()` masks IRQ exceptions before
+  waiting on TMR8, then disables that source before unmasking the core. The
+  wait observes the controller independently of CPSR.I. With I clear, the
+  [block hook](t210/bpmp.cpp) stops before the next block. The emulator
+  switches to IRQ mode, saves CPSR in SPSR_irq and PC + 4 in LR_irq, and
+  starts at `EVP_COP_IRQ_VECTOR`. Unicorn executes the guest's return.
+- **[Watchdogs](t210/watchdog.cpp).** WDT0–4 divide the selected timer's
+  pulses, including every period skipped during a time jump. START clears
+  the expiry count. Disabling requires the unlock pattern. Stage one can
+  raise IRQ 123 (CPU watchdogs) or 124 (BPMP watchdog). Stages two and three
+  update status only. Stage four with SYSRESET or PMCRESET requests a warm
+  reboot and records watchdog reason 1. FIQ escalation is deferred.
 - **Probe-magic constants.** Several reads return fixed values, not because
   they are tweakable but because the chip-detection code expects exact
   cookies: `MAX17050.DevName=0x00AC`, `BQ24193.VendorPart=0x2F`, the BM92T36

@@ -74,7 +74,7 @@ WIN_CXXFLAGS = -Wall -g -O2 -std=c++17 -MMD -MP -I. -I$(IMGUI_DIR)              
 WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -limm32 -lole32 -loleaut32 -lversion -lsetupapi -lcfgmgr32            -lcomdlg32 -lgdi32 -lrpcrt4 -lws2_32 -luuid -lshell32 -ladvapi32 -luser32
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
-.PHONY: all clean windows test test-display test-storage
+.PHONY: all clean windows test test-display test-storage test-bpmp
 
 all: $(OUTPUT)
 
@@ -116,6 +116,19 @@ tests/ccplex/payload.bin: tests/ccplex/payload.c tests/ccplex/link.ld
 KERNEL_PAYLOADS = tests/kernelcpu/payload.bin tests/kernelcpu/payload_portable.bin
 $(KERNEL_PAYLOADS): tests/kernelcpu/build.sh tests/kernelcpu/payload.c tests/kernelcpu/cpu0.S tests/kernelcpu/link.ld
 	sh tests/kernelcpu/build.sh $(if $(findstring _portable,$@),portable)
+
+BPMP_PAYLOADS = tests/bpmp/irq.bin tests/bpmp/watchdog.bin tests/bpmp/watchdog_halted.bin
+tests/bpmp/events: tests/bpmp/events.cpp t210/bpmp_events.o t210/watchdog.o
+	$(CXX) $(CXXFLAGS) -o $@ $^
+
+tests/bpmp/watchdog_halted.bin: BPMP_FLAGS = -DHALTED_EXPIRY
+tests/bpmp/watchdog.bin tests/bpmp/watchdog_halted.bin: tests/bpmp/watchdog.c tests/ccplex/link.ld
+	$(TEST_CC) $(TEST_CFLAGS) $(BPMP_FLAGS) -T tests/ccplex/link.ld -o $(@:.bin=.elf) $<
+	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
+
+tests/bpmp/irq.bin: tests/bpmp/irq.c tests/ccplex/link.ld
+	$(TEST_CC) $(TEST_CFLAGS) -T tests/ccplex/link.ld -o $(@:.bin=.elf) $<
+	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
 
 tests/joycon/transport: tests/joycon/transport.cpp t210/joycon_rail.o t210/joycon_rail.h
 	$(CXX) $(CXXFLAGS) -o $@ $< t210/joycon_rail.o
@@ -167,7 +180,11 @@ test-display: $(OUTPUT) $(DISPLAY_PAYLOADS) $(DISPLAY_P2) $(DISPLAY_HOST)
 test-storage: $(OUTPUT) tests/storage/block_image tests/storage/payload.bin
 	sh tests/storage/run.sh ./$(OUTPUT) tests/storage/payload.bin
 
-test: test-display test-storage tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) tests/joycon/payload.bin tests/joycon/transport
+test-bpmp: $(OUTPUT) tests/bpmp/events $(BPMP_PAYLOADS)
+	./tests/bpmp/events
+	sh tests/bpmp/run.sh ./$(OUTPUT) tests/bpmp
+
+test: test-display test-storage test-bpmp tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
@@ -184,6 +201,7 @@ clean:
 	      tests/joycon/transport tests/joycon/transport.d \
 	      tests/storage/payload.elf tests/storage/payload.bin tests/storage/out.log \
 	      tests/storage/block_image tests/storage/block_image.d \
+	      $(BPMP_PAYLOADS) $(BPMP_PAYLOADS:.bin=.elf) tests/bpmp/events tests/bpmp/events.d tests/bpmp/out.log \
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \
 	      tests/usb/payload_*.elf tests/usb/payload_*.bin tests/usb/out_*.log \
 	      tests/display/payload_*.elf tests/display/payload_*.bin \

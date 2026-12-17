@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 struct EmuState;
 
 // Load a script from a file path, or - if the argument isn't a readable file -
@@ -19,6 +21,9 @@ bool input_script_load(const char *spec);
 
 // True when a script was loaded successfully.
 bool input_script_active();
+
+// Next script event in guest time while the BPMP waits for an interrupt.
+uint64_t input_script_deadline();
 
 // Apply any events that are due at the current state.emu_usec. Call once per
 // emulator loop iteration; cheap no-op when no script is loaded.

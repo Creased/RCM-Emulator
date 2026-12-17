@@ -45,6 +45,9 @@ uint32_t bpmp_timerus_read(EmuState *state);
 // halt): whatever poll loop was being paced is over.
 void   bpmp_clock_jumped();
 
+// Service devices and input while a FLOW store has the BPMP stopped.
+void   bpmp_sleep(EmuState *state, uint64_t until_us, bool wake_irq);
+
 // End the current batch at the next block boundary - a clean stop, unlike
 // uc_emu_stop() from an MMIO callback, which abandons the block in flight
 // with the PC back at its start. Used when CPU0 is released, so its first

@@ -8,6 +8,7 @@
  * Usage: ./rcm_emu <payload.bin>
  */
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -255,6 +256,97 @@ static uc_engine *setup_emulation(EmuState *state, uint8_t *payload, size_t payl
     printf("[emu] MMIO windows mapped\n");
 
     return uc;
+}
+
+static constexpr uint64_t CPU0_QUANTUM_US = 250;
+
+static void refresh_display(EmuState &state) {
+    using namespace std::chrono;
+    static auto last = steady_clock::now();
+    auto now = steady_clock::now();
+    if (now - last < milliseconds(16)) return;
+    sdl_display_update(&state, state.uc);
+    config_window_render(&state);
+    console_window_render(&state);
+    last = now;
+}
+
+static void service_inputs(EmuState &state) {
+    // Scripted button input (--input-script).
+    input_script_tick(state);
+    // Keyboard VOL presses end after their fixed guest duration.
+    for (int k = 0; k < 2; k++) {
+        std::atomic<uint64_t> &until = k ? state.kbd_vol_down_until : state.kbd_vol_up_until;
+        std::atomic<bool> &btn = k ? state.btn_vol_down : state.btn_vol_up;
+        uint64_t u = until.load();
+        if (u && state.emu_usec >= u) {
+            until = 0;
+            btn = false;
+            printf("[input] UP   %s @emu_usec=%llu\n", k ? "VOL_DOWN" : "VOL_UP  ",
+                   (unsigned long long)state.emu_usec);
+        }
+    }
+    bpmp_sample_gpio(&state);
+    uint64_t release = state.kbd_vol_up_until.load();
+    uint64_t due = std::min(input_script_deadline(), release ? release : UINT64_MAX);
+    // A script can have two actions due together. Let the guest observe
+    // the first before ending another block for the second.
+    state.gpio_input_us = std::max(due, state.emu_usec + 1);
+}
+
+// Complete the HALT store only once an eligible source has fired. Stopping
+// Unicorn inside an MMIO callback would instead restart the whole block,
+// including any stores preceding HALT. CPU0 and the watchdog keep running.
+void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
+    auto &events = s->bpmp_events;
+    uint64_t poll = s->emu_usec + 10000;
+    bpmp_tick(s);
+    if (events.gpio_enabled() || wake_irq) service_inputs(*s);
+    while (s->running && !s->reboot_requested && s->emu_usec < until &&
+           !(wake_irq && events.irq() >= 0)) {
+        uint64_t next = std::min(until, events.wake_deadline(wake_irq));
+        if (!wake_irq && next == UINT64_MAX) break;
+        // Even a timer-only wait must latch an edge if PX6 changes twice
+        // before the deadline. Only the selected sources can end the wait.
+        bool poll_inputs = wake_irq || events.gpio_enabled();
+        if (poll_inputs) {
+            next = std::min(next, poll);
+            next = std::min(next, s->gpio_input_us);
+        }
+        if (ccplex_cpu0_running()) next = std::min(next, s->emu_usec + CPU0_QUANTUM_US);
+
+        s->bpmp_slept_us += next - s->emu_usec;
+        s->emu_usec = next;
+        bpmp_clock_jumped();
+        if (ccplex_cpu0_running()) {
+            ccplex_run(s, next);
+            dock_tick(s);
+        }
+        bpmp_tick(s);
+        display_tick(s);
+        if (!poll_inputs || s->reboot_requested) continue;
+
+        // A button can be the only possible wake source. Keep accepting
+        // live input and reset/quit even with CPU0 off and no armed timer.
+        if (next >= poll) {
+            poll = next + 10000;
+            do {
+                if (!sdl_display_poll_events(s, s->uc)) {
+                    s->running = false;
+                    break;
+                }
+                refresh_display(*s);
+                if (s->paused) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } while (s->paused && s->running && !s->reboot_requested);
+            if (!s->running || s->reboot_requested) break;
+            if (!ccplex_cpu0_running() && input_script_deadline() == UINT64_MAX &&
+                events.wake_deadline() == UINT64_MAX && until == UINT64_MAX)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        service_inputs(*s);
+    }
+    if (!s->running || s->reboot_requested)
+        uc_emu_stop(s->uc);
 }
 
 // ==================== Main ====================
@@ -603,14 +695,11 @@ int main(int argc, char *argv[]) {
     // and display updates to keep the UI responsive.
 
     const uint64_t BATCH_INSTRUCTIONS = 100000; // Instructions per batch
-    const int DISPLAY_UPDATE_MS = 16;           // ~60 FPS
     // While CPU0 is running the two cores advance in lockstep slices of this
     // many BPMP instructions (250 us of emulated time). The BPMP polls CPU0's
     // mailbox every 500 us, so neither side ever waits on a stale view of the
     // other for longer than one of its own poll intervals.
-    const uint64_t CPU0_QUANTUM_INSTRUCTIONS = 2500;
-
-    auto last_display_update = std::chrono::steady_clock::now();
+    const uint64_t CPU0_QUANTUM_INSTRUCTIONS = CPU0_QUANTUM_US * 10;
 
     while (state.running) {
         // Process SDL events (keyboard input, window close)
@@ -786,20 +875,7 @@ int main(int argc, char *argv[]) {
                 }
             }
 
-            // Scripted button input (--input-script).
-            input_script_tick(state);
-            // Keyboard VOL presses end after their fixed guest duration.
-            for (int k = 0; k < 2; k++) {
-                std::atomic<uint64_t> &until = k ? state.kbd_vol_down_until : state.kbd_vol_up_until;
-                std::atomic<bool> &btn = k ? state.btn_vol_down : state.btn_vol_up;
-                uint64_t u = until.load();
-                if (u && state.emu_usec >= u) {
-                    until = 0;
-                    btn = false;
-                    printf("[input] UP   %s @emu_usec=%llu\n", k ? "VOL_DOWN" : "VOL_UP  ",
-                           (unsigned long long)state.emu_usec);
-                }
-            }
+            service_inputs(state);
 
             // Touch injection for the Nyx GUI popup (eMMC Issues Warning).
             // Nyx initializes after the IPL stage; we inject a tap once enough
@@ -837,6 +913,7 @@ int main(int argc, char *argv[]) {
                     state.emu_usec += CPU0_QUANTUM_INSTRUCTIONS / 10;
                     state.bpmp_slept_us += CPU0_QUANTUM_INSTRUCTIONS / 10;
                     ccplex_run(&state, state.emu_usec);
+                    bpmp_tick(&state);
                     dock_tick(&state);
                     display_tick(&state);
                     if (state.reboot_requested.load())
@@ -861,9 +938,13 @@ int main(int argc, char *argv[]) {
                     break;
                 }
                 // CPU0 catches up to the BPMP's clock.
+                bpmp_tick(&state);
+                if (state.reboot_requested.load()) break;
                 ccplex_run(&state, state.emu_usec);
                 dock_tick(&state);
                 display_tick(&state);
+                if (state.bpmp_events.gpio_enabled() && state.emu_usec >= state.gpio_input_us)
+                    service_inputs(state);
                 if (state.reboot_requested.load())
                     break;
             }
@@ -871,15 +952,7 @@ int main(int argc, char *argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
-        // Update display periodically
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_display_update);
-        if (elapsed.count() >= DISPLAY_UPDATE_MS) {
-            sdl_display_update(&state, uc);
-            config_window_render(&state);
-            console_window_render(&state);
-            last_display_update = now;
-        }
+        refresh_display(state);
     }
 
     // Cleanup

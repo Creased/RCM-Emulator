@@ -975,6 +975,10 @@ void ccplex_bus_tick(EmuState *state) {
   m.ns += NS_PER_BUS_ACCESS;
   m.bus_accesses++;
   state->emu_usec = m.ns / 1000;
+  // CPU0 can program and sample a shared timer within one parked BPMP
+  // slice. Make its status visible before dispatching that bus access.
+  if (state->emu_usec >= state->bpmp_events.deadline())
+    bpmp_tick(state);
 }
 
 uint64_t ccplex_now_us() { return m.ns / 1000; }

@@ -17,6 +17,7 @@
 
 #include <unicorn/unicorn.h>
 #include "t210/block_image.h"
+#include "t210/bpmp_events.h"
 #include "t210/dc_color.h"
 #include "t210/dc_timing.h"
 #include "t210/joycon_rail.h"
@@ -331,6 +332,8 @@ struct EmuState {
     // while CPU0 still runs - the handoff fusee and hekate's L4T launch do.
     // Time keeps passing for CPU0; the BPMP executes nothing until reset.
     bool bpmp_halted = false;
+    BpmpEvents bpmp_events;
+    uint64_t gpio_input_us = UINT64_MAX;
 
     // Payload kept around for soft reboot (re-write to IRAM and reset PC).
     uint8_t *payload_ptr = nullptr;

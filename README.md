@@ -200,6 +200,24 @@ Audio goes to WASAPI on Windows and ALSA/PulseAudio on Linux; SDL picks the
 backend, so nothing in the emulator cares which. `RCM_EMU_NO_AUDIO=1` skips
 playback entirely, which is what CI uses since a runner has no sound device.
 
+## BPMP interrupts and watchdogs
+
+The ARM32 BPMP can wait for an interrupt with `STOP_UNTIL_IRQ`, or select
+`HALT_LIC_IRQ` alongside a timed `WAITEVENT`. An enabled interrupt can wake
+the BPMP even when the ARM IRQ mask is set. With the mask clear, Unicorn
+enters the handler at `EVP_COP_IRQ_VECTOR` on a block boundary. The guest
+can return to either ARM or Thumb code.
+
+The legacy controller routes TMR0–9, watchdog interrupts and the active-low
+**VOL+** input on PX6. Use the Up arrow or `--input-script "30 VOL_UP 50"`
+to press VOL+ for 50 ms starting at 30 ms of guest time. Acknowledging an
+edge consumes it. A held active level immediately raises the interrupt again.
+
+WDT0–4 count guest timer pulses. A system or PMC reset on the fourth expiry
+restarts the payload with `PMC_RST_STATUS` set to `1`. The usual warm-reset
+rules apply, including retention of `SCRATCH0` and storage overlays. FIQ
+delivery and individual core resets from watchdogs are outside this model.
+
 ## CCPLEX CPU0
 
 A payload can boot the first Cortex-A57 exactly as bdk's `ccplex_boot_cpu0()`
@@ -257,6 +275,7 @@ initialisation.
 
 ```bash
 make test                                   # CPU, SE, USB, storage, display and Joy-Cons (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
 make test-storage                           # Host block image tests and SDMMC guest on disposable media
 make test-display                           # Just the display guests and host timing/color tests
 tests/hwtest/build.sh build-hwtest          # build hwtest-rcm (+ gcc-aarch64-linux-gnu)
@@ -268,7 +287,10 @@ The test runners start the emulator in temporary directories, so nearby
 paths are resolved before changing directories. Use absolute paths for any
 additional input files. Logs stay under `tests/`.
 
-- **CPU** checks power and clock gating, reset, WFE, fault injection, EL1
+- **[BPMP](tests/bpmp/)** checks source masking, edge and level interrupts,
+  timed and IRQ wake selection, ARM and Thumb exception return, and watchdog
+  service and expiry while running or asleep.
+- **CPU0** checks power and clock gating, reset, WFE, fault injection, EL1
   exceptions and timer interrupts. The stock kernel guest also tests PSCI.
   The portable variant assigns PPI 27 to Group 1 and sets the priority mask
   at EL3 so it can test the timer without EL3 firmware.
@@ -547,10 +569,9 @@ For implementation details, see [DESIGN.md](DESIGN.md).
 
 ## Limitations
 
-- **BPMP plus one A57.** CPU0 runs bare-metal AArch64 handed to it by a
-  payload; there is no GIC, no generic timer, no secondary cores and no guest
-  exception delivery (a fault halts CPU0 and says so). Horizon and Atmosphère
-  are out of reach.
+- **BPMP plus one A57.** CPU0 has its own GIC and timer model. Secondary
+  cores and full guest exception delivery remain unsupported. An unhandled
+  CPU0 fault stops that core and prints a diagnostic.
 - **Subset of MMIO (Memory-Mapped I/O).** Peripherals are modelled to the depth
   required by the payloads above. New payloads may exercise registers that fall
   through to the default catch-all and need handlers added.

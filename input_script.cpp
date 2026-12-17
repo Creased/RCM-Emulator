@@ -376,6 +376,20 @@ bool input_script_load(const char *spec) {
 
 bool input_script_active() { return g_active; }
 
+uint64_t input_script_deadline() {
+  if (!g_active) return UINT64_MAX;
+  uint64_t next = UINT64_MAX;
+  for (size_t i = g_done; i < g_events.size(); ++i) {
+    const Event &ev = g_events[i];
+    if (ev.released) continue;
+    bool waiting = ev.key == Key::WaitUart && !ev.matched;
+    uint64_t due = ev.pressed || waiting ? ev.until_us : ev.at_us;
+    next = std::min(next, due + g_pause_us);
+    if (!ev.pressed) break;
+  }
+  return next;
+}
+
 // Check each newly appended character, so a marker survives log trimming
 // and a reboot cannot satisfy a wait with text from the previous boot.
 void input_script_uart_b(const EmuState &state) {

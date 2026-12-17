@@ -5,6 +5,7 @@
 
 #include "../emu_state.h"
 #include "memory_map.h"
+#include "mmio.h"
 
 namespace {
 
@@ -36,6 +37,8 @@ constexpr uint64_t POLL_WINDOW = 200;
 struct Clock {
   uint64_t limit = 0;     // insn_count at which the current batch ends
   uint32_t pending = 0;   // instructions of the block now executing
+  bool take_irq = false;
+  uint32_t irq_pc = 0, irq_cpsr = 0;
   // TIMERUS pacing (see above).
   bool polling = false;
   uint64_t poll_insn = 0; // insn_count at the last TIMERUS read
@@ -181,11 +184,28 @@ void hook_block(uc_engine *uc, uint64_t address, uint32_t size, void *ud) {
   EmuState *s = (EmuState *)ud;
   commit(s, clk.pending);
   clk.pending = 0;
+  if (s->emu_usec >= s->bpmp_events.deadline()) {
+    bpmp_tick(s);
+    if (s->reboot_requested) return;
+  }
   // Return before the first block of the next display frame. In particular
   // a guest may overwrite a surface immediately after seeing V_BLANK.
-  if (s->insn_count >= clk.limit || s->emu_usec >= s->display_deadline_us) {
+  if (s->insn_count >= clk.limit || s->emu_usec >= s->display_deadline_us ||
+      (s->bpmp_events.gpio_enabled() && s->emu_usec >= s->gpio_input_us)) {
     uc_emu_stop(uc);
     return;
+  }
+
+  // Only test CPSR while the normal COP line is asserted. Do not consume
+  // the source on entry: an uncleared level interrupts again after return.
+  if (s->bpmp_events.irq() >= 0) {
+    uc_reg_read(uc, UC_ARM_REG_CPSR, &clk.irq_cpsr);
+    if (!(clk.irq_cpsr & 0x80)) {
+      clk.irq_pc = uint32_t(address);
+      clk.take_irq = true;
+      uc_emu_stop(uc);
+      return;
+    }
   }
 
   if (nop_slide(uc, s, address)) {
@@ -234,7 +254,25 @@ uc_err bpmp_run(uc_engine *uc, EmuState *state, uint64_t begin,
   // null function pointer took the BPMP there, and from then on every start
   // returned at once without running anything - the main loop spun forever
   // waiting for instructions to retire. The PC is 32 bits wide.
-  uc_err err = uc_emu_start(uc, begin, 1ULL << 32, 0, 0);
+  uc_err err;
+  for (;;) {
+    clk.take_irq = false;
+    err = uc_emu_start(uc, begin, 1ULL << 32, 0, 0);
+    if (err != UC_ERR_OK || !clk.take_irq) break;
+
+    // The block at irq_pc has not executed. Enter ARM IRQ mode first so
+    // Unicorn selects SP_irq, LR_irq and SPSR_irq. SUBS pc,lr,#4 restores
+    // the original state (including Thumb/IT) at the interrupted block.
+    constexpr uint32_t mode = 0x1F, thumb = 1u << 5, jazelle = 1u << 24;
+    constexpr uint32_t it = (3u << 25) | (0x3Fu << 10);
+    uint32_t cpsr = (clk.irq_cpsr & ~(mode | thumb | jazelle | it)) | 0x92;
+    uint32_t lr = clk.irq_pc + 4;
+    if ((err = uc_reg_write(uc, UC_ARM_REG_CPSR, &cpsr)) != UC_ERR_OK ||
+        (err = uc_reg_write(uc, UC_ARM_REG_SPSR, &clk.irq_cpsr)) != UC_ERR_OK ||
+        (err = uc_reg_write(uc, UC_ARM_REG_LR, &lr)) != UC_ERR_OK)
+      break;
+    begin = state->bpmp_events.vector;
+  }
   // If something other than the budget ended the run (an MMIO handler
   // calling uc_emu_stop, a fault), the block in flight has still run to its
   // end - Unicorn only checks for a stop between blocks - so credit it.
