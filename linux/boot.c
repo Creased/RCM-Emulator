@@ -96,6 +96,11 @@ void _start(void) {
     REG(CAR + 0x030) = 2;                        /* HCLK /1, PCLK /3 */
     REG(CAR + 0x370) = 0x20000000;               /* CCLKLP_BURST_POLICY: run, clk_m */
 
+    /* BDK's initial Erista SDRAM clock. The kernel uses this inherited
+     * rate to budget display bandwidth before EMC scaling comes up. */
+    REG(CAR + 0x19C) = 0x40188002;               /* CLK_SOURCE_EMC: PLLP / 2, 204 MHz */
+    REG(CAR + 0x664) = 0x40000000;               /* CLK_SOURCE_EMC_DLL: PLLP */
+
     i2c5_write(0x3C, 0x40, 0x1C);                /* MAX77620 AME_GPIO: GPIO5 plain */
     i2c5_write(0x3C, 0x3B, 0x09);                /* GPIO5: push-pull, out high */
     i2c5_write(0x1B, 0x00, 0x80 | 55);           /* MAX77621 VOUT: on, 0.950 V */

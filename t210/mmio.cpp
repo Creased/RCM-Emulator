@@ -2376,6 +2376,10 @@ uint32_t misc_read(EmuState *state, uint64_t addr) {
     uint32_t result;
     if (state->dma.mc_read(offset, result))
       return result;
+    // MC_CLIENT_HOTRESET_STATUS and _1 report which clients have no
+    // outstanding requests. DMA completes synchronously on this thread.
+    if (offset == 0x204 || offset == 0x974)
+      return mmio_regs.get(addr - 4);
     if (offset == 0x65C)
       return 0x40000000; // MC_IRAM_BOM: set to bridge IRAM boundary
     // MC_EMEM_CFG (0x50) holds the external memory size in MB. Payloads that

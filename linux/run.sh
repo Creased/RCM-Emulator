@@ -12,9 +12,14 @@ set -e
 D=$(cd "$(dirname "$0")" && pwd)
 E=$(cd "$D/.." && pwd)
 IMAGE=$1; DTB=$2; LOG=${3:-$D/boot.log}; SECS=${4:-600}
-shift 4 2>/dev/null || shift $#
+if [ "$#" -ge 4 ]; then shift 4; else shift "$#"; fi
 export PATH=/opt/devkitpro/devkitARM/bin:/opt/devkitpro/devkitA64/bin:$PATH
-[ -f "$D/boot.bin" ] || sh "$D/build.sh"
+for src in boot.c shim.S link.ld build.sh; do
+    if [ ! -f "$D/boot.bin" ] || [ "$D/$src" -nt "$D/boot.bin" ]; then
+        sh "$D/build.sh"
+        break
+    fi
+done
 cd "$E"
 SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-dummy} RCM_EMU_NO_AUDIO=1 timeout "$SECS" \
     ./rcm_emu "$D/boot.bin" --oem erista \

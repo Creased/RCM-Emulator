@@ -4,9 +4,13 @@
 # kept past init, one CPU, verbose logging. The bootloader normally edits
 # bootargs the same way; nothing else changes.
 set -e
-DTC=${DTC:-$HOME/l4t/kernel/kernel-4.9/scripts/dtc/dtc}
+if [ -z "${DTC:-}" ]; then
+    DTC=$HOME/l4t/kernel/kernel-4.9/scripts/dtc/dtc
+    if [ ! -x "$DTC" ]; then DTC=dtc; fi
+fi
 IN=$1; OUT=$2
 T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
 "$DTC" -I dtb -O dts -q -o "$T/in.dts" "$IN"
 ARGS=${BOOTARGS:-"earlycon=uart8250,mmio32,0x70006040 keep_bootcon console=tty0 maxcpus=1 nosmp loglevel=8 ignore_loglevel clk_ignore_unused printk.time=1"}
 python3 - "$T/in.dts" "$T/out.dts" "$ARGS" <<'PY'
@@ -19,5 +23,4 @@ if n != 1:
 open(sys.argv[2], "w").write(s)
 PY
 "$DTC" -I dts -O dtb -q -o "$OUT" "$T/out.dts"
-rm -rf "$T"
 echo "built $OUT"

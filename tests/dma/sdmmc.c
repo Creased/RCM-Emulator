@@ -169,6 +169,16 @@ static void exercise(const struct card *c) {
 
 __attribute__((section(".text.start"), noreturn))
 void _start(void) {
+    MC(0x200) = 0x204;
+    MC(0x970) = 0x12;
+    MC(0x204) = 0;  /* status is read-only */
+    if (MC(0x204) != 0x204 || MC(0x974) != 0x12)
+        finish("FAIL MC client flush");
+    MC(0x200) &= ~4u;
+    MC(0x970) = 0;
+    if (MC(0x204) != 0x200 || MC(0x974) != 0)
+        finish("FAIL MC client resume");
+    MC(0x200) = 0;
     for (u32 i = 0; i < 4 * 4096; i += 4)
         REG(VA + i) = 0xA5A5A5A5u;
     setup(&sd);

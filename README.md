@@ -356,9 +356,11 @@ access. The clock controller's registers read their TRM reset values until
 written ([t210/car_reset.h](t210/car_reset.h)), since the kernel's clock
 driver walks hundreds of them. `RCM_EMU_CPU0_PROFILE=1` prints where CPU0 is
 once a second of real time, to tell a hung kernel from a slow one. The
-console comes out on UART-B. The local L4T 4.9.140 test kernel handles its
-null-pointer futex probe and reaches USB initialization. The next observed
-failure is an I²C FIFO flush timeout followed by an idle-loop soft lockup.
+console comes out on UART-B. The L4T 4.9.140 test image now initializes
+I²C, USB and both display controllers. The BPMP handoff selects a 204 MHz
+EMC clock, which Linux uses to budget display bandwidth. Without an
+initramfs, the local test kernel's no-root patch parks PID 1 after init.
+An unmodified kernel needs a root filesystem or an initramfs.
 
 ### CPU0 data aborts
 
