@@ -8,7 +8,9 @@ typedef unsigned int u32;
 #define EVP(o) W(0x702EF700u + (o))
 #define MAILBOX 0x702EC058
 #define MB(n) W(MAILBOX + (n) * 4)
+#define SMP(o) W(0x702EC000u + (o))
 #define AGICD(o) W(0x702F9000u + (o))
+#define AGIC_BYTE(o) (*(volatile unsigned char *)(0x702F9000u + (o)))
 #define AGICC(o) W(0x702FA000u + (o))
 #define HOST_IRQ (W(0x50041210u) & (1u << 6)) /* GICD_ISPENDR4, ID 134 */
 #define MC(o) W(0x70019000u + (o))
@@ -167,6 +169,38 @@ static void exchange(u32 data, u32 request, u32 count, int stop) {
     CHECK((AGICD(0x204) & 0x33) == 0x30 && !HOST_IRQ);
 }
 
+static void adma_irq_banks(void) {
+    /* AGIC SPIs 24 and 45 are the first and last audio DMA channels.
+     * Software-pend both to test the distributor independently of DMA. */
+    enum { FIRST = 56, LAST = 77, LOW_BIT = 1u << 24, HIGH_BIT = 1u << 13 };
+    CHECK((AGICD(0x004) & 0x1F) == 2 && AGICD(0x800) == 0x01010101);
+    AGICD(0x208) = 0xFF000000u; /* Padding in the last bank is unimplemented. */
+    CHECK(!(AGICD(0x208) & 0xFF000000u));
+    AGIC_BYTE(0x400 + FIRST) = 0xA0;
+    AGIC_BYTE(0x400 + LAST) = 0x70;
+    AGIC_BYTE(0x800 + FIRST) = 1;
+    AGIC_BYTE(0x800 + LAST) = 2;
+    AGICD(0x104) = LOW_BIT;
+    AGICD(0x108) = HIGH_BIT;
+    AGICD(0x208) = HIGH_BIT;
+    CHECK((AGICD(0x208) & HIGH_BIT) && !HOST_IRQ);
+    AGIC_BYTE(0x800 + LAST) = 1;
+    AGICD(0x204) = LOW_BIT;
+    CHECK(HOST_IRQ && AGICC(0x0C) == LAST);
+    CHECK((AGICD(0x308) & HIGH_BIT) && !(AGICD(0x208) & HIGH_BIT) && !HOST_IRQ);
+    AGICC(0x10) = LAST;
+    CHECK(!(AGICD(0x308) & HIGH_BIT) && HOST_IRQ);
+    AGICD(0x284) = LOW_BIT;
+    CHECK(!HOST_IRQ);
+    AGICD(0x188) = HIGH_BIT;
+    AGICD(0x208) = HIGH_BIT;
+    CHECK(!(AGICD(0x108) & HIGH_BIT) && !HOST_IRQ);
+    AGICD(0x288) = HIGH_BIT;
+    AGICD(0x184) = LOW_BIT;
+    CHECK(!(AGICD(0x208) & HIGH_BIT) && !HOST_IRQ);
+    line("adsp ADMA interrupt banks OK");
+}
+
 static void irq_roundtrip(void) {
     program(CODE);
     EVP(0x20) = CODE + ((u32)irq_start - (u32)adsp_image);
@@ -238,6 +272,15 @@ void _start(void) {
     boot(CODE, DATA, 11);
     exchange(DATA, 0x80001234, 12, 0);
     line("adsp physical mailbox and AGIC OK");
+    CHECK(!SMP(0x1C));
+    SMP(0x20) = 0x105; /* SET only implements the low eight bits. */
+    SMP(0x20) = 2;
+    CHECK(SMP(0x1C) == 7 && !SMP(0x20) && !SMP(0x24));
+    SMP(0x24) = 6;
+    CHECK(SMP(0x1C) == 1);
+    SMP(0x24) = 1;
+    CHECK(!SMP(0x1C));
+    adma_irq_banks();
     W(DATA) = 91; /* clock stop must resume the loop, not reload the seed */
     exchange(DATA, 0x80005678, 13, 1);
     CHECK(W(DATA + 4) == 11);

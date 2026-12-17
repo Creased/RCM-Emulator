@@ -14,7 +14,7 @@ fail() {
 
 SDL_VIDEODRIVER=dummy RCM_EMU_NO_AUDIO=1 timeout -k 2 "${LIMIT:-30}" \
     "$EMU" "$PAYLOAD" >"$LOG" 2>&1 || fail "emulator exit $?"
-for marker in 'physical mailbox and AGIC' 'clock stop and private ARAM' \
+for marker in 'physical mailbox and AGIC' 'ADMA interrupt banks' 'clock stop and private ARAM' \
     'IRQ entry and return' 'write denial' 'reset and APE SMMU'; do
     grep -Fxq "[uartB] adsp $marker OK" "$LOG" || fail "missing $marker"
     echo "  ok    ADSP $marker"

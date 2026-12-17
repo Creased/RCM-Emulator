@@ -12,6 +12,9 @@
 namespace {
 constexpr uint32_t Vectors = AMC_BASE + 0x700;
 constexpr uint32_t Mailbox = AMISC_BASE + 0x58;
+constexpr uint32_t SharedSemaphore = AMISC_BASE + 0x1C;
+constexpr uint32_t SharedSemaphoreSet = AMISC_BASE + 0x20;
+constexpr uint32_t SharedSemaphoreClear = AMISC_BASE + 0x24;
 constexpr uint32_t Private = 0x00C00000;
 constexpr uint32_t Page = 4096;
 
@@ -31,7 +34,7 @@ uint32_t &reg(uint32_t address) {
 
 uint32_t read_reg(EmuState *state, uint32_t a, unsigned size, bool local) {
   if (a - AGICD_BASE < Page)
-    return agic_dist_read(a - AGICD_BASE, size);
+    return agic_dist_read(local, a - AGICD_BASE, size);
   if (a - AGICC_BASE < Page)
     return agic_cpu_read(local, a - AGICC_BASE);
   if (a - AMISC_BASE >= sizeof(dsp.regs))
@@ -45,6 +48,8 @@ uint32_t read_reg(EmuState *state, uint32_t a, unsigned size, bool local) {
   }
   if (a == AMISC_BASE + 0x4C)
     return uint32_t(dsp.low) << 31;
+  if ((a & ~3u) == SharedSemaphoreSet || (a & ~3u) == SharedSemaphoreClear)
+    return 0; // command strobes
   return reg(a) >> (8 * (a & 3));
 }
 
@@ -57,6 +62,16 @@ void write_reg(uint32_t a, unsigned size, uint32_t value, bool local) {
     return;
   const unsigned shift = (a & 3) * 8;
   uint32_t mask = (size == 4 ? ~0u : (1u << (size * 8)) - 1) << shift;
+  if ((a & ~3u) == SharedSemaphoreSet || (a & ~3u) == SharedSemaphoreClear) {
+    uint32_t bits = (value << shift) & mask & 0xFF;
+    if ((a & ~3u) == SharedSemaphoreSet)
+      reg(SharedSemaphore) |= bits;
+    else
+      reg(SharedSemaphore) &= ~bits;
+    return;
+  }
+  if ((a & ~3u) == SharedSemaphore)
+    mask &= 0xFF;
   uint32_t old = reg(a);
   reg(a) = (old & ~mask) | ((value << shift) & mask);
   if (a - Mailbox < 16 && ((old ^ reg(a)) & (1u << 31)))
