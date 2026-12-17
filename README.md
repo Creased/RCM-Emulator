@@ -204,11 +204,11 @@ playback entirely, which is what CI uses since a runner has no sound device.
 
 ## Device DMA and the Tegra SMMU
 
-XUSB, SD, eMMC, PCIe, VIC and display use physical addresses after reset.
+XUSB, SD, eMMC, PCIe, VIC, display and ADSP use physical addresses after reset.
 A guest can enable
 the Tegra system MMU through the [memory controller](DESIGN.md#device-dma-and-the-tegra-smmu)
 to give each device its own address space. Unicorn continues to run the BPMP
-and CPU0 with their existing memory maps. USB2 uses checked physical DMA.
+and A57s with their existing memory maps. USB2 uses checked physical DMA.
 
 On a rejected request, look for `[dma]` in the log. The guest can read the
 client, direction and fault address from `MC_ERR_STATUS` and `MC_ERR_ADR`.
@@ -232,7 +232,7 @@ boundary and device limitations.
 
 ## Tracking RAM writes
 
-Set `RCM_EMU_TRACK_WRITES=1` to track 4 KiB pages written by both Unicorn
+Set `RCM_EMU_TRACK_WRITES=1` to track 4 KiB pages written by the Unicorn
 engines, DMA and direct device writes. An unchanged panel can then skip its
 byte comparison, and CPU0 can skip checking unchanged code pages. The final
 `[writes]` line counts clean and dirty panel frames. Tracking costs about
@@ -312,7 +312,7 @@ the emulated clock. Output is prefixed `[ccplex]`:
 A release with something missing does not run the core - silicon would not -
 and says what was missing, e.g. `[ccplex] CPU0 released from reset but cannot
 run: CPU rail off (MAX77621 VOUT_EN / MAX77620 GPIO5 EN pin)`. PCIe and
-MSELECT answer CPU0 only; the BPMP reads all ones from them, as measured on
+MSELECT answer CCPLEX masters. The BPMP reads all ones from them, as measured on
 real consoles. Details in [DESIGN.md](DESIGN.md#ccplex-cpu0).
 
 ### Starting the other A57s
@@ -322,6 +322,15 @@ EL1h with the supplied context in x0. Each core has its own generic timers,
 GIC CPU interface and private interrupts. The four engines share RAM and
 take turns in core order. `CPU_OFF` parks the caller and `AFFINITY_INFO`
 reports whether a core is online.
+
+### Audio processor
+
+The ADSP runs ARM code on a separate Unicorn Cortex-A9. The
+[ADSP test](tests/adsp/payload.c) programs the reset vector, exchanges
+messages with the BPMP and handles a mailbox interrupt. It also boots with
+the APE SMMU enabled and verifies that a denied write stops the ADSP.
+This covers small guest programs. Full audio firmware, the ADSP watchdog
+and audio effects are outside the model. SDL playback still uses I²S.
 
 ### Booting Linux on CPU0
 
@@ -389,6 +398,7 @@ make test-gpu                               # GMMU, GPFIFO copies and syncpoints
 make test-writes                            # Compare nine snapshots with write tracking off and on
 make test-lp0                               # Power wake, retention, masked and invalid resume cases
 make test-smp                               # Four A57s, PSCI, SGIs and private timer interrupts
+make test-adsp                              # A9 reset, clock gating, mailbox IRQs and APE SMMU
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
@@ -685,6 +695,7 @@ flowchart LR
     t210 --> dma["dma_bus.{h,cpp}<br/>Device DMA and Tegra SMMU"]
     t210 --> gpu["gpu, gpu_channel, gpu_memory<br/>Maxwell GPFIFO, DMA copy and GMMU"]
     t210 --> cpus["bpmp.{h,cpp} BPMP clock<br/>ccplex.{h,cpp} Four A57s<br/>gic.{h,cpp} GIC-400"]
+    t210 --> audio["adsp.{h,cpp} Cortex-A9<br/>agic.{h,cpp} Mailbox interrupts"]
     t210 --> pcie["pcie.{h,cpp}<br/>root complex + CYW4356"]
     pcie --> wifi["bcm4356, bcm4356_msgbuf, bcm4356_wl<br/>chip memory, rings and offline Wi-Fi"]
     t210 --> se["se_engine.{h,cpp}<br/>AES-128, SHA-256, RSA, RNG"]

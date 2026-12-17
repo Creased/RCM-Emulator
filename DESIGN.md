@@ -138,6 +138,7 @@ Read and write refer to the device's access to RAM.
 | XUSB device | 0x28C | 76 | 77 |
 | SDMMC1 | 0xA94 | 96 | 100 |
 | SDMMC4 | 0xAA0 | 99 | 103 |
+| APE (ADSP) | 0xAB8 | 122 | 123 |
 
 The top two bits of a 34-bit device address select one of four 7-bit ASIDs
 in the client register. Program a directory via `PTB_ASID` (0x01C) and
@@ -918,6 +919,28 @@ same for any payload without a rebuild (`input_script.cpp`): button presses
 and touchscreen taps (`<ms> TAP <x> <y>`, in the 1280x720 picture, inverted
 through bdk's touch scaling) keyed to `emu_usec`. That is how Nyx's USB tools
 are reached headless.
+
+## Audio processor
+
+`t210/adsp.cpp` runs a Cortex-A9 in a separate ARM32 Unicorn engine. Set
+bit 7 in CAR `CLK_OUT_ENB_Y` and release bit 7 in `RST_DEVICES_Y` after
+programming the reset vector. The first 64 bytes of the A9 vector page
+mirror AMC at `0x702EF700`. Clock gating pauses execution. Reset discards
+the engine, private 8 MiB of ARAM at `0x00400000` and mailbox state. The
+budget is 20 instructions per guest microsecond, capped at 250 µs per slice.
+
+The A9 maps shared pages on demand through the APE client. Both data and
+instruction accesses go through the MC. A denied request latches the
+fault address and client, then halts this engine until reset. SMMU writes
+invalidate Unicorn mappings before the next slice. If reads and writes
+at the same address lead to different RAM pages, the second direction
+stops the engine. A single Unicorn mapping cannot represent that split.
+
+AMISC mailboxes at `0x702EC058` through `0x702EC064` raise audio GIC IDs
+32–35 when posted with bit 31 set. Clearing the bit acknowledges a message
+and raises IDs 36–39 until the next post. Target bit 0 routes to the host
+on SPI 102. Target bit 1 uses the A9 IRQ vector at `0x18`. Both interfaces
+share the distributor and have separate priority masks and active IDs.
 
 ## CCPLEX CPU0
 

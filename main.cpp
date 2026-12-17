@@ -28,6 +28,7 @@
 #include "trace.h"
 #include "t210/bpmp.h"
 #include "t210/ccplex.h"
+#include "t210/adsp.h"
 #include "t210/dock.h"
 #include "t210/memory_map.h"
 #include "t210/mmio.h"
@@ -268,6 +269,15 @@ static uc_engine *setup_emulation(EmuState *state, uint8_t *payload, size_t payl
 
 static constexpr uint64_t CPU0_QUANTUM_US = 250;
 
+static bool other_cores_running() {
+    return ccplex_any_running() || adsp_running();
+}
+
+static void run_other_cores(EmuState *state) {
+    ccplex_run(state, state->emu_usec);
+    adsp_run(state, state->emu_usec);
+}
+
 static void refresh_display(EmuState &state) {
     using namespace std::chrono;
     static auto last = steady_clock::now();
@@ -321,13 +331,13 @@ void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
             next = std::min(next, poll);
             next = std::min(next, s->gpio_input_us);
         }
-        if (ccplex_any_running()) next = std::min(next, s->emu_usec + CPU0_QUANTUM_US);
+        if (other_cores_running()) next = std::min(next, s->emu_usec + CPU0_QUANTUM_US);
 
         s->bpmp_slept_us += next - s->emu_usec;
         s->emu_usec = next;
         bpmp_clock_jumped();
-        if (ccplex_any_running()) {
-            ccplex_run(s, next);
+        if (other_cores_running()) {
+            run_other_cores(s);
             dock_tick(s);
         }
         bpmp_tick(s);
@@ -347,7 +357,7 @@ void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
                 if (s->paused) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             } while (s->paused && s->running && !s->reboot_requested);
             if (!s->running || s->reboot_requested) break;
-            if (!ccplex_any_running() && input_script_deadline() == UINT64_MAX &&
+            if (!other_cores_running() && input_script_deadline() == UINT64_MAX &&
                 events.wake_deadline() == UINT64_MAX && until == UINT64_MAX)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -357,7 +367,7 @@ void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
         uc_emu_stop(s->uc);
 }
 
-// LP0 stops both processors. Only the always-on clock, buttons and script
+// LP0 stops all processors. Only the always-on clock, buttons and script
 // advance. Poll the host in real time when no scripted event is pending.
 static void lp0_step(EmuState &state) {
     uint64_t deadline = input_script_deadline();
@@ -944,10 +954,9 @@ int main(int argc, char *argv[]) {
             while (state.running && !state.paused && !state.lp0.sleeping &&
                    state.insn_count < batch_end) {
                 if (state.bpmp_halted) {
-                    // The BPMP parked itself for good after handing off to
-                    // CPU0. It retires nothing; time runs on for CPU0 at the
-                    // rate the BPMP's clock would have advanced it.
-                    if (!ccplex_any_running()) {
+                    // The BPMP has handed off to the other processors.
+                    // Its clock still determines the rate of virtual time.
+                    if (!other_cores_running()) {
                         printf("[emu] BPMP halted and CPU0 stopped, shutting down emulator\n");
                         state.running = false;
                         break;
@@ -957,7 +966,7 @@ int main(int argc, char *argv[]) {
                     parked_left -= CPU0_QUANTUM_INSTRUCTIONS;
                     state.emu_usec += CPU0_QUANTUM_INSTRUCTIONS / 10;
                     state.bpmp_slept_us += CPU0_QUANTUM_INSTRUCTIONS / 10;
-                    ccplex_run(&state, state.emu_usec);
+                    run_other_cores(&state);
                     if (state.lp0.sleeping) break;
                     bpmp_tick(&state);
                     dock_tick(&state);
@@ -967,7 +976,7 @@ int main(int argc, char *argv[]) {
                     continue;
                 }
                 uint64_t budget = batch_end - state.insn_count;
-                if (ccplex_any_running() && budget > CPU0_QUANTUM_INSTRUCTIONS)
+                if (other_cores_running() && budget > CPU0_QUANTUM_INSTRUCTIONS)
                     budget = CPU0_QUANTUM_INSTRUCTIONS;
 
                 uc_reg_read(uc, UC_ARM_REG_PC, &pc);
@@ -984,10 +993,10 @@ int main(int argc, char *argv[]) {
                     break;
                 }
                 if (state.lp0.sleeping) break;
-                // CPU0 catches up to the BPMP's clock.
+                // The A57s and audio processor catch up to the BPMP's clock.
                 bpmp_tick(&state);
                 if (state.reboot_requested.load()) break;
-                ccplex_run(&state, state.emu_usec);
+                run_other_cores(&state);
                 if (state.lp0.sleeping) break;
                 dock_tick(&state);
                 display_tick(&state);
@@ -1026,7 +1035,8 @@ int main(int argc, char *argv[]) {
     console_window_shutdown();
     config_window_shutdown();
     sdl_display_shutdown();
-    ccplex_reset(&state);   // closes CPU0's engine, if one is up
+    adsp_reset();
+    ccplex_reset(&state);   // close any A57 engines before freeing shared RAM
     uc_close(uc);
 
     free(state.iram_ptr);

@@ -1,4 +1,5 @@
 #include "ccplex.h"
+#include "adsp.h"
 #include "bpmp.h"
 
 #include <algorithm>
@@ -1242,9 +1243,8 @@ static void run_core(EmuState *state, unsigned id, uint64_t target) {
   m.target_ns = target;
   m.in_run = true;
 
-  // A parked BPMP cannot have changed code, but a sibling might have
-  // done so even if it powered itself off at the end of the last slice.
-  if (!state->bpmp_halted || cluster.last_cpu != id)
+  // The ADSP and sibling A57s can modify code even with the BPMP parked.
+  if (!state->bpmp_halted || adsp_running() || cluster.last_cpu != id)
     drop_stale_code();
   cluster.last_cpu = id;
 

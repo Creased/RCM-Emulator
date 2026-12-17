@@ -9,6 +9,7 @@
 #include "memory_map.h"
 #include "bpmp.h"
 #include "ccplex.h"
+#include "adsp.h"
 #include "pcie.h"
 #include "gic.h"
 #include "gpu.h"
@@ -3280,12 +3281,14 @@ static void flow_write(EmuState *state, uint64_t addr, uint32_t val) {
 
     // WAITEVENT | JTAG at a payload handoff. A watchdog can still reset
     // the SoC while the BPMP is parked with no CPU0 to keep time for it.
-    if (!ccplex_any_running() && state->bpmp_events.wake_deadline(false) != UINT64_MAX) {
+    if (!ccplex_any_running() && !adsp_running() &&
+        state->bpmp_events.wake_deadline(false) != UINT64_MAX) {
       bpmp_sleep(state, UINT64_MAX, false);
       if (state->reboot_requested || !state->running) return;
     }
-    if (ccplex_any_running()) {
-      printf("[flow] BPMP halted for good (val=0x%08X); CPU0 runs on\n", val);
+    if (ccplex_any_running() || adsp_running()) {
+      printf("[flow] BPMP halted for good (val=0x%08X); %s runs on\n", val,
+             ccplex_cpu0_running() ? "CPU0" : ccplex_any_running() ? "CCPLEX" : "ADSP");
       fflush(stdout);
       state->bpmp_halted = true;
       bpmp_yield();
@@ -3592,6 +3595,11 @@ void clk_rst_write(EmuState *state, uint64_t addr, uint32_t val) {
   // The PCIe root complex depends on PLLE, PLLREFE and the PCIE/AFI/
   // PCIEXCLK/UPHY/padctl reset+enable bits, so it shadows the same writes.
   pcie_car_write(state, offset, val);
+  if (offset >= 0x298 && offset <= 0x2AC) {
+    constexpr uint32_t adsp = 1u << 7;
+    adsp_set_lines(state, clk_rst_read(state, CLK_RST_BASE + 0x298) & adsp,
+                   clk_rst_read(state, CLK_RST_BASE + 0x2A4) & adsp);
+  }
   // The CPU complex: CPU reset/clock enables, PLLX and CCLK.
   ccplex_car_write(state, offset, val);
 }
@@ -4729,6 +4737,8 @@ static uint32_t i2c_empty_bus_read(uint64_t address) {
 }
 
 uint32_t mmio_bus_read(EmuState *state, uint64_t address, unsigned size) {
+  if (adsp_register(address))
+    return adsp_read(state, uint32_t(address), size);
   if (address >= GPU_BASE && address < GPU_BASE + GPU_SIZE)
     return gpu_read(state, uint32_t(address - GPU_BASE), size);
   // host1x syncpoints: the heads' per-frame increments are brought up to
@@ -4934,6 +4944,8 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
 void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
                     uint64_t value) {
   uint32_t val = (uint32_t)value;
+  if (adsp_register(address))
+    return adsp_write(state, uint32_t(address), size, val);
   if (address >= GPU_BASE && address < GPU_BASE + GPU_SIZE) {
     gpu_write(state, uint32_t(address - GPU_BASE), size, val, [](unsigned id) {
       if (id < 192)
@@ -5019,7 +5031,8 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
     pmc_write(state, address, val);
   } else if (address >= MC_BASE && address < MC_BASE + MC_SIZE) {
     display_tick(state);
-    state->dma.mc_write(uint32_t(address - MC_BASE), val);
+    if (state->dma.mc_write(uint32_t(address - MC_BASE), val) && address >= MC_BASE + 0x10)
+      adsp_invalidate();
   } else if (address >= FLOW_CTLR_BASE &&
              address < FLOW_CTLR_BASE + FLOW_CTLR_SIZE) {
     flow_write(state, address, val);
@@ -5148,6 +5161,9 @@ const struct {
     {I2S_BASE, I2S_SIZE},
     {ADMAIF_BASE, ADMAIF_SIZE},
     {ADMA_BASE, ADMA_SIZE},
+    {AMISC_BASE, 0x2000},
+    {AMC_BASE, 0x1000},
+    {AGICD_BASE, 0x2000},
     {SE_BASE, SE_SIZE},
     {TSEC_BASE, TSEC_SIZE},
     {SYSCTR0_BASE, SYSCTR0_SIZE},
@@ -5250,6 +5266,7 @@ void mmio_init(uc_engine *uc, EmuState *state) {
   pcie_reset(state);
   ccplex_reset(state);
   gic_reset();
+  adsp_reset();
   gpu_reset();
   state->dma.set_irq([](bool level) { gic_set_spi(77, level); });
   dock_reset(state);
@@ -5275,6 +5292,7 @@ void mmio_soft_reset(EmuState *state, bool power_cycle, bool lp0) {
   // left them - and, after a PMIC reset, CPU rails still switched on.
   ccplex_reset(state);
   pcie_reset(state);
+  adsp_reset();
   if (lp0)
     gic_reset();
   se_engine_reset();

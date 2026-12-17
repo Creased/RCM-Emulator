@@ -8,7 +8,7 @@
 class WriteTracker;
 
 enum class DmaClient {
-  Usb2, Xusb, Sdmmc1, Sdmmc4, Afi, Vic,
+  Usb2, Xusb, Sdmmc1, Sdmmc4, Afi, Vic, Ape,
   DcA, DcB, DcC, DcD, DcT, DcbA, DcbB, DcbC, DcCursor, DcbCursor, Gpu, Count
 };
 
@@ -36,6 +36,9 @@ public:
   // one device operation and without intervening table or register changes.
   bool map_pages(DmaClient client, uint64_t address, size_t count, bool write,
                  std::vector<uint8_t *> &pages);
+  // The A9 can map an entire page with both permissions only if the
+  // opposite direction reaches the same RAM. A probe must not raise an IRQ.
+  bool aliases_page(DmaClient client, uint32_t page, bool write, const uint8_t *ram);
   bool read(DmaClient client, uint64_t address, void *dst, size_t count);
   bool write(DmaClient client, uint64_t address, const void *src, size_t count);
   // Resolve the entire batch before committing any data or completion records.

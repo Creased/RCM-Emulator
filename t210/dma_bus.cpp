@@ -18,6 +18,7 @@ constexpr Route routes[] = {
     {"USB2", 0, 29, 59}, {"XUSB", 0x28C, 76, 77},
     {"SDMMC1", 0xA94, 96, 100}, {"SDMMC4", 0xAA0, 99, 103},
     {"AFI", 0x238, 14, 49}, {"VIC", 0x284, 108, 109},
+    {"APE", 0xAB8, 122, 123},
     {"DISPLAY0A", 0x240, 1}, {"DISPLAY0B", 0x240, 3}, {"DISPLAY0C", 0x240, 5},
     {"DISPLAYD", 0x240, 115}, {"DISPLAYT", 0x240, 90},
     {"DISPLAY0AB", 0x244, 2}, {"DISPLAY0BB", 0x244, 4}, {"DISPLAY0CB", 0x244, 6},
@@ -347,6 +348,22 @@ bool DmaBus::map_pages(DmaClient client, uint64_t address, size_t count, bool wr
     address += span.size;
   }
   return true;
+}
+
+bool DmaBus::aliases_page(DmaClient client, uint32_t page, bool write,
+                          const uint8_t *ram) {
+  const size_t index = size_t(client);
+  if ((page & PageMask) || index >= size_t(DmaClient::Count) ||
+      (write && !routes[index].write_id))
+    return false;
+  uint64_t pa = page;
+  size_t len = PageMask + 1;
+  uint32_t attrs = 0;
+  if (translated(client, write) &&
+      !walk(regs.client_asid[index], page, write, pa, len, attrs))
+    return false;
+  auto w = physical(pa);
+  return w.data == ram && w.size >= len;
 }
 
 bool DmaBus::read(DmaClient client, uint64_t address, void *dst, size_t count) {
