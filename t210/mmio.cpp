@@ -3,7 +3,7 @@
 #include "trace.h"
 #include "../emu_state.h"
 #include "../input_script.h"
-#include "../platform.h"
+#include "sdmmc.h"
 #include "i2c3.h"
 #include "memory_map.h"
 #include "bpmp.h"
@@ -46,75 +46,6 @@ static void request_reboot(EmuState *state, bool power_cycle) {
 
 BusMaster g_bus_master = BUS_BPMP;
 
-// Standard CRC32 (poly 0xEDB88320), matching hekate's crc32_calc(0, ...) which
-// the payload uses to validate the GPT. Init/final via ~ like the reference.
-static uint32_t emu_crc32(const uint8_t *buf, size_t len) {
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < len; i++) {
-    crc ^= buf[i];
-    for (int b = 0; b < 8; b++)
-      crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1)));
-  }
-  return ~crc;
-}
-
-// Synthesize a minimal but spec-valid Switch eMMC GPT so hwtest's [eMMC GPT]
-// probe reads "EFI PART" with matching header/entry CRC32s instead of
-// "signature missing" when no --rawnand image is loaded. Returns a buffer
-// covering LBA 0..2 (protective-MBR sector left zero); header at LBA 1
-// (offset 512), 128-byte entries at LBA 2 (offset 1024). Byte offset into the
-// buffer == byte offset into the GPP, so the read path can copy directly.
-static const uint8_t *emmc_synth_gpt(size_t *out_len) {
-  // 6 sectors: LBA 0 (MBR) + LBA 1 (header) + LBA 2..4 (11*128 = 1408 B of
-  // entries spans three sectors). Undersizing this overflows the buffer.
-  static uint8_t gpt[6 * 512];
-  static bool built = false;
-  *out_len = sizeof(gpt);
-  if (built) return gpt;
-  memset(gpt, 0, sizeof(gpt));
-
-  struct Part { const char *name; uint64_t first, last; };
-  static const Part parts[] = {
-      {"PRODINFO", 34, 8191},                 {"PRODINFOF", 8192, 16383},
-      {"BCPKG2-1-Normal-Main", 16384, 32767}, {"BCPKG2-2-Normal-Sub", 32768, 49151},
-      {"BCPKG2-3-SafeMode-Main", 49152, 65535},{"BCPKG2-4-SafeMode-Sub", 65536, 81919},
-      {"BCPKG2-5-Repair-Main", 81920, 98303}, {"BCPKG2-6-Repair-Sub", 98304, 114687},
-      {"SAFE", 114688, 245759},               {"SYSTEM", 245760, 5488639},
-      {"USER", 5488640, 60014591},
-  };
-  const uint32_t nparts = sizeof(parts) / sizeof(parts[0]);
-
-  uint8_t *entries = gpt + 2 * 512; // LBA 2
-  for (uint32_t i = 0; i < nparts; i++) {
-    uint8_t *e = entries + i * 128;
-    memset(e + 0x00, 0x11, 16);         // partition type GUID (non-zero => used)
-    memset(e + 0x10, 0x20 + i, 16);     // unique partition GUID
-    *(uint64_t *)(e + 0x20) = parts[i].first;
-    *(uint64_t *)(e + 0x28) = parts[i].last;
-    for (uint32_t c = 0; parts[i].name[c] && c < 36; c++) // name UTF-16LE
-      *(uint16_t *)(e + 0x38 + c * 2) = (uint16_t)parts[i].name[c];
-  }
-  uint32_t ent_crc = emu_crc32(entries, nparts * 128);
-
-  uint8_t *hdr = gpt + 1 * 512; // LBA 1
-  memcpy(hdr + 0x00, "EFI PART", 8);
-  *(uint32_t *)(hdr + 0x08) = 0x00010000; // revision 1.0
-  *(uint32_t *)(hdr + 0x0C) = 0x5C;       // header size 92
-  *(uint32_t *)(hdr + 0x10) = 0;          // header CRC (filled after)
-  *(uint64_t *)(hdr + 0x18) = 1;          // my LBA
-  *(uint64_t *)(hdr + 0x20) = 60030975;   // alternate (backup) LBA
-  *(uint64_t *)(hdr + 0x28) = 34;         // first usable LBA
-  *(uint64_t *)(hdr + 0x30) = 60014591;   // last usable LBA
-  memset(hdr + 0x38, 0xAB, 16);           // disk GUID
-  *(uint64_t *)(hdr + 0x48) = 2;          // partition entry LBA
-  *(uint32_t *)(hdr + 0x50) = nparts;     // number of entries
-  *(uint32_t *)(hdr + 0x54) = 128;        // size of each entry
-  *(uint32_t *)(hdr + 0x58) = ent_crc;    // entry-array CRC32
-  *(uint32_t *)(hdr + 0x10) = emu_crc32(hdr, 0x5C); // header CRC32 (field zeroed)
-
-  built = true;
-  return gpt;
-}
 
 /*
  * Central MMIO dispatcher.
@@ -2306,8 +2237,7 @@ static void sd_status(uint8_t ss[64]) {
 // Laid out as the R2 response registers carry it, CSD[127:8]: bdk shifts
 // each word left by 8 to put the stripped CRC back.
 static void sd_csd(EmuState *state, uint32_t r[4]) {
-  uint64_t bytes = state->sd_fd >= 0 ? (uint64_t)file_size64(state->sd_fd)
-                                     : 32ull << 30;
+  uint64_t bytes = state->storage.sd.size();
   uint64_t units = bytes / (512u << 10);
   uint32_t c_size = units ? (uint32_t)std::min<uint64_t>(units - 1, 0x3FFFFF)
                           : 0;
@@ -2358,13 +2288,6 @@ static uint8_t *emmc_ext_csd() {
   memset(x, 0, 512);
   x[192] = 7;          // EXT_CSD_REV: eMMC v5.0
   x[196] = 0x57;       // CARD_TYPE: HS400_1.8V | HS200_1.8V | DDR_1.8V | HS_52 | HS_26
-  // 32GB worth of sectors (BDK only uses sec_cnt for sanity, not for read
-  // addressing).
-  uint32_t sec_cnt = 64 * 1024 * 1024;
-  x[212] = sec_cnt & 0xFF;
-  x[213] = (sec_cnt >> 8) & 0xFF;
-  x[214] = (sec_cnt >> 16) & 0xFF;
-  x[215] = (sec_cnt >> 24) & 0xFF;
   // BOOT0/BOOT1 and RPMB are 4 MiB each on the Switch's eMMC: 32 x 128 KiB.
   x[226] = 32;         // BOOT_SIZE_MULT
   x[168] = 32;         // RPMB_SIZE_MULT
@@ -2765,7 +2688,6 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
     if (offset == 0x0E || (offset == 0x0C && size == 4)) {
       uint32_t cmdreg = (offset == 0x0C) ? (val >> 16) : val;
       uint32_t cmd = (cmdreg >> 8) & 0x3F;
-      bool is_read = (trnmod & 0x0010); // Bit 4 of TRNMOD is Read/Write
 
       if (base == SDMMC1_BASE) {
         TRACE("[sdmmc] W: offset 0x%X = 0x%08X (PC=0x%08llX)\n", offset, val,
@@ -2832,7 +2754,11 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
         // bails with storage->initialized = 0 — which silently breaks all
         // later sdmmc_storage_read calls (returns 0 without issuing CMD18).
         if (base == SDMMC4_BASE) {
-          const uint8_t *ext_csd = emmc_ext_csd();
+          uint8_t *ext_csd = emmc_ext_csd();
+          // SEC_COUNT excludes both boot areas, including on combined media.
+          uint32_t sectors = state->storage.gpp.size() / BlockImage::sector_size;
+          for (unsigned i = 0; i < 4; ++i)
+            ext_csd[212 + i] = uint8_t(sectors >> (8 * i));
 
           uint64_t dma_addr = 0;
           // Tegra's SDMMC uses register 0x58 as the SDMA system-address
@@ -3029,9 +2955,8 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
             uc_mem_write(uc, dma_addr, scr, 8);
           norintsts |= 0x0002;
         } else {
-          TRACE("[sdmmc] ERROR: Storage command %d on base 0x%llX but fd is "
-                 "-1. (Missing --sd or --boot0?)\n",
-                 cmd, (unsigned long long)base);
+          TRACE("[sdmmc] CMD51 without CMD55 on base 0x%llX\n",
+                (unsigned long long)base);
         }
         rsp[0] = r1_base | (4 << 9);
         break;
@@ -3040,181 +2965,23 @@ void misc_write(uc_engine *uc, EmuState *state, uint64_t addr, int64_t value,
       case 18:
       case 24:
       case 25: {
-        int fd = -1;
-        if (base == SDMMC1_BASE)
-          fd = state->sd_fd;
-        else {
-          // eMMC Support
-          if (state->emmc_partition == 1)
-            fd = state->emmc_boot0_fd;
-          else if (state->emmc_partition == 2)
-            fd = state->emmc_boot1_fd;
-          else
-            fd = -2; // GPP (handled below)
-        }
-
-        {   // fd == -1: no image behind it - do_io serves it as blank
-          uint64_t sector = arg;
-          uint64_t file_off = sector * 512;
-          uint16_t bcnt =
-              (blkcnt == 0 && (cmd == 18 || cmd == 25)) ? 1 : blkcnt;
-          if (bcnt == 0)
-            bcnt = 1;
-          if (cmd == 17 || cmd == 18) {
-            TRACE("[sdmmc] %s READ CMD%d: Sector = %llu, Count = %u (part=%u)\n",
-                   (base == SDMMC1_BASE) ? "SD" : "eMMC", cmd,
-                   (unsigned long long)sector, bcnt,
-                   (base == SDMMC1_BASE) ? 0 : state->emmc_partition);
-          }
-          size_t xfer_len = bcnt * 512;
-
-          // A write that did not land, or a DMA address nothing backs, ends
-          // the command with a data error instead of a silent "complete".
-          bool io_err = false;
-          // Read `len` bytes at `off` of one image file into buf. Anything
-          // past its end reads as blank, as on a card larger than its dump.
-          auto file_read = [&](int f, uint64_t off, uint8_t *buf, size_t len) {
-            ssize_t res = pread(f, buf, len, (off_t)off);
-            if (res < 0)
-              res = 0;
-            if ((size_t)res < len)
-              TRACE("[sdmmc] short read at 0x%llX: %zd of %zu bytes\n",
-                    (unsigned long long)off, res, len);
-          };
-          auto file_write = [&](int f, uint64_t off, const uint8_t *buf,
-                                size_t len) {
-            ssize_t res = pwrite(f, buf, len, (off_t)off);
-            if (res != (ssize_t)len) {
-              printf("[sdmmc] write of %zu bytes at 0x%llX failed (%zd)\n", len,
-                     (unsigned long long)off, res);
-              io_err = true;
-            }
-          };
-
-          auto do_io = [&](int current_fd, uint64_t current_off,
-                           uint64_t dma_addr, size_t len) {
-            std::vector<uint8_t> io_buf(len, 0);
-            if (!is_read && uc_mem_read(uc, dma_addr, io_buf.data(), len) != UC_ERR_OK) {
-              io_err = true;
-              return;
-            }
-            if (current_fd == -2) { // GPP Spanning
-              // No rawnand image loaded: serve a synthesized valid GPT so the
-              // [eMMC GPT] probe sees "EFI PART" with good CRCs instead of
-              // "signature missing". Everything outside LBA 0..2 reads as zero.
-              if (state->emmc_gpp_fds.empty()) {
-                if (is_read) {
-                  size_t glen = 0;
-                  const uint8_t *gpt = emmc_synth_gpt(&glen);
-                  for (size_t o = 0; o < len; o++) {
-                    uint64_t abs = current_off + o;
-                    if (abs < glen) io_buf[o] = gpt[abs];
-                  }
-                }
-              } else {
-                // Hekate-style rawnand splitting can use 2GB or 4GB chunks.
-                // Stat the first part once and cache; assumes all but the
-                // last part are the same size (true for both Hekate's
-                // standard 4GB-FAT32-friendly splits and tools that use 2GB
-                // chunks).
-                static uint64_t part_size = 0;
-                if (!part_size) {
-                  int64_t sz = file_size64(state->emmc_gpp_fds[0]);
-                  part_size = sz > 0 ? (uint64_t)sz : 4ULL * 1024 * 1024 * 1024;
-                  TRACE("[sdmmc] GPP part size detected: %llu bytes\n",
-                        (unsigned long long)part_size);
-                }
-                // A transfer can straddle two parts (a 2 GiB split falls in
-                // the middle of SYSTEM): go part by part. Past the last part
-                // the device is blank; writes there have nowhere to go.
-                size_t done = 0;
-                while (done < len) {
-                  uint64_t off = current_off + done;
-                  size_t idx = (size_t)(off / part_size);
-                  uint64_t part_off = off % part_size;
-                  size_t n = (size_t)std::min<uint64_t>(len - done, part_size - part_off);
-                  if (idx < state->emmc_gpp_fds.size()) {
-                    int real_fd = state->emmc_gpp_fds[idx];
-                    if (is_read)
-                      file_read(real_fd, part_off, io_buf.data() + done, n);
-                    else
-                      file_write(real_fd, part_off, io_buf.data() + done, n);
-                  } else if (!is_read) {
-                    printf("[sdmmc] eMMC write past the last rawnand part "
-                           "(0x%llX) dropped\n", (unsigned long long)off);
-                    io_err = true;
-                  }
-                  done += n;
-                }
-              }
-            } else if (current_fd >= 0) {
-              if (is_read)
-                file_read(current_fd, current_off, io_buf.data(), len);
-              else
-                file_write(current_fd, current_off, io_buf.data(), len);
-            }
-            // No image behind this partition (BOOT1, a BOOT0 not given):
-            // it reads as blank and swallows writes.
-            if (is_read && uc_mem_write(uc, dma_addr, io_buf.data(), len) != UC_ERR_OK)
-              io_err = true;
-          };
-
-          if (trnmod & 0x0001) {            // DMA Enabled (Bit 0 of TRNMOD)
-            uint32_t dmasel = hostctl & 0x18;
-            if (dmasel == 0x10 || dmasel == 0x18) {
-              // ADMA2 (SD Host Controller spec 1.13): each descriptor is
-              // attr (bit 0 Valid, bit 1 End, 5:4 Act: 10b transfer, 11b
-              // link), a 16-bit length (0 = 64 KiB) and the address - 32
-              // bits in an 8-byte descriptor, 64 in a 12-byte one. The walk
-              // is bounded: a table with no End bit must not run through all
-              // of DRAM.
-              bool d64 = dmasel == 0x18;
-              uint64_t desc_addr = adma_addr;
-              for (int n = 0; n < 4096; n++) {
-                uint8_t desc[12] = {0};
-                if (uc_mem_read(uc, desc_addr, desc, d64 ? 12 : 8) != UC_ERR_OK) {
-                  errintsts |= 1u << 9;   // ADMA error
-                  break;
-                }
-                uint16_t attr = (uint16_t)(desc[0] | (desc[1] << 8));
-                uint32_t dlen = (uint32_t)(desc[2] | (desc[3] << 8));
-                if (!dlen)
-                  dlen = 65536;
-                uint64_t addr = (uint64_t)desc[4] | ((uint64_t)desc[5] << 8) |
-                                ((uint64_t)desc[6] << 16) | ((uint64_t)desc[7] << 24);
-                if (d64)
-                  addr |= ((uint64_t)desc[8] | ((uint64_t)desc[9] << 8) |
-                           ((uint64_t)desc[10] << 16) | ((uint64_t)desc[11] << 24)) << 32;
-                if (!(attr & 0x01)) {     // not Valid: the engine stops, in error
-                  errintsts |= 1u << 9;
-                  break;
-                }
-                uint32_t act = (attr >> 4) & 3;
-                if (act == 2) {           // transfer
-                  do_io(fd, file_off, addr, dlen);
-                  file_off += dlen;
-                } else if (act == 3) {    // link to the next table
-                  desc_addr = addr;
-                  continue;
-                }
-                if (attr & 0x02)          // End
-                  break;
-                desc_addr += d64 ? 12 : 8;
-              }
-            } else { // SDMA
-              do_io(fd, file_off, adma_addr, xfer_len);
-            }
-          } else { // PIO
-            do_io(fd, file_off, sysad, xfer_len);
-          }
-          if (io_err)
-            errintsts |= 1u << 4;         // data timeout
-        }
-        // R1 for the read/write command itself: TRAN, READY_FOR_DATA, no
-        // error bits. bdk checks this cached response after every transfer;
-        // it used to hold whatever the previous command had answered.
+        BlockImage *image = base == SDMMC1_BASE
+                                ? &state->storage.sd
+                                : state->storage.partition(state->emmc_partition);
+        // Single-block commands ignore a block count left over from CMD18/25.
+        uint16_t count = (cmd == 18 || cmd == 25) && blkcnt ? blkcnt : 1;
+        bool read = cmd == 17 || cmd == 18;
+        TRACE("[sdmmc] %s %s CMD%d: Sector = %u, Count = %u (part=%u)\n",
+              base == SDMMC1_BASE ? "SD" : "eMMC", read ? "READ" : "WRITE",
+              cmd, arg, count, base == SDMMC1_BASE ? 0 : state->emmc_partition);
+        uint32_t error = sdmmc_transfer(uc, image, arg, count, read, trnmod,
+                                        hostctl, adma_addr, sysad);
+        if (error)
+          errintsts |= error;
+        else
+          norintsts |= 0x0002; // Transfer Complete
+        // R1: TRAN, READY_FOR_DATA. Data errors are reported by the host.
         rsp[0] = r1_base | (4 << 9) | (1u << 8);
-        norintsts |= 0x0002; // Transfer Complete
         break;
       }
       }

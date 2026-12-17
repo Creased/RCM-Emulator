@@ -54,7 +54,6 @@
 #include <unicorn/unicorn.h>
 
 #include "../emu_state.h"
-#include "../platform.h"
 #include "memory_map.h"
 #include "nbd.h"
 
@@ -526,14 +525,13 @@ private:
 
   // Compare what was read with the SD image, when the disk is the size of it.
   const char *compare_sd(uint32_t lba, const std::vector<uint8_t> &got) {
-    if (!g_state || g_state->sd_fd < 0)
+    if (!g_state || !g_state->storage.sd.backed())
       return "no SD image to compare with";
-    int64_t size = file_size64(g_state->sd_fd);
-    if (size / 512 != (int64_t)blocks_ + 1)
+    const BlockImage &sd = g_state->storage.sd;
+    if (sd.size() / 512 != uint64_t(blocks_) + 1)
       return "not the SD image's size, not compared";
     std::vector<uint8_t> want(got.size());
-    if (pread(g_state->sd_fd, want.data(), want.size(),
-              (long long)lba * 512) != (ssize_t)want.size())
+    if (!sd.read(uint64_t(lba) * 512, want.data(), want.size()))
       return "SD image unreadable";
     return memcmp(want.data(), got.data(), got.size()) == 0
                ? "matches the SD image"

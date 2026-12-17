@@ -265,9 +265,15 @@ bool emu_trace_enabled = false;
 int main(int argc, char *argv[]) {
     if (getenv("RCM_EMU_TRACE"))
         emu_trace_enabled = true;
-    for (int i = 1; i < argc; i++)
+    // A missing value for another flag must never swallow --overlay and
+    // silently enable writes to the original images.
+    StorageOptions images;
+    for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--trace") == 0)
             emu_trace_enabled = true;
+        if (strcmp(argv[i], "--overlay") == 0)
+            images.overlay = true;
+    }
 
     // "--fault list" names the faults and exits. Scanned here, like --trace,
     // so it works without a payload: it is how you find the names to use.
@@ -288,7 +294,7 @@ int main(int argc, char *argv[]) {
     if (argc < 2) {
         picked = payload_picker_run();
         if (picked.empty()) {
-            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--boot0 <boot0.bin>] [--rawnand <rawnand_prefix>] [--prod-keys <prod.keys>] [--oem erista|mariko] [--display-diagnostics] [--joycon none|left|right|both] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
+            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--emmc FILE | [--boot0 FILE] [--boot1 FILE] [--rawnand FILE_OR_PREFIX]] [--overlay] [--prod-keys <prod.keys>] [--oem erista|mariko] [--display-diagnostics] [--joycon none|left|right|both] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
             fprintf(stderr, "\nControls:\n");
             fprintf(stderr, "  Arrow Up/Down = VOL+/VOL- buttons\n");
             fprintf(stderr, "  Enter         = POWER button\n");
@@ -327,18 +333,23 @@ int main(int argc, char *argv[]) {
     // BOOT0 was deliberately removed: the emulator must not silently
     // contradict the ini, otherwise "patch the ini and re-run" stops
     // being a deterministic loop.
-    const char *sd_path = nullptr;
-    const char *boot0_path = nullptr;
-    const char *rawnand_prefix = nullptr;
     const char *prod_keys_path = nullptr;
 
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--sd") == 0 && i + 1 < argc) {
-            sd_path = argv[++i];
-        } else if (strcmp(argv[i], "--boot0") == 0 && i + 1 < argc) {
-            boot0_path = argv[++i];
-        } else if (strcmp(argv[i], "--rawnand") == 0 && i + 1 < argc) {
-            rawnand_prefix = argv[++i];
+        std::string *path = nullptr;
+        if (strcmp(argv[i], "--sd") == 0) path = &images.sd;
+        else if (strcmp(argv[i], "--emmc") == 0) path = &images.emmc;
+        else if (strcmp(argv[i], "--boot0") == 0) path = &images.boot0;
+        else if (strcmp(argv[i], "--boot1") == 0) path = &images.boot1;
+        else if (strcmp(argv[i], "--rawnand") == 0) path = &images.rawnand;
+        if (path) {
+            if (!path->empty() || i + 1 >= argc || !argv[i + 1][0] ||
+                strncmp(argv[i + 1], "--", 2) == 0) {
+                fprintf(stderr, "[storage] %s requires exactly one path\n", argv[i]);
+                free(payload);
+                return 1;
+            }
+            *path = argv[++i];
         } else if (strcmp(argv[i], "--prod-keys") == 0 && i + 1 < argc) {
             prod_keys_path = argv[++i];
         } else if (strcmp(argv[i], "--display-diagnostics") == 0) {
@@ -496,45 +507,32 @@ int main(int argc, char *argv[]) {
     // Default to sd.img in the working directory when --sd is not given, so the
     // payload mounts a real FAT volume instead of failing on an empty card
     // ("f_mount failed (13)" / NO FAT at init). Explicit --sd always wins.
-    if (!sd_path && access("sd.img", F_OK) == 0) {
-        sd_path = "sd.img";
+    if (images.sd.empty() && access("sd.img", F_OK) == 0) {
+        images.sd = "sd.img";
         printf("[emu] No --sd given; defaulting to sd.img\n");
     }
-
-    if (sd_path) {
-        state.sd_fd = open(sd_path, O_RDWR | O_BINARY);
-        if (state.sd_fd < 0) perror("[emu] Failed to open SD image");
-        else printf("[emu] SD image opened: %s\n", sd_path);
+    std::string storage_error;
+    if (!state.storage.open(images, storage_error)) {
+        fprintf(stderr, "[storage] %s\n", storage_error.c_str());
+        free(payload);
+        return 1;
     }
-    // No image, no card: the slot starts empty, so card detect (PZ1) reads
-    // empty and SDMMC1 commands time out, as on a console with no card in.
-    // This used to present a blank card that FatFs then found no volume on.
-    // The config window's SD toggle can still insert a blank card.
-    if (state.sd_fd < 0 && state.sd_inserted.load()) {
+    if (!images.sd.empty()) printf("[emu] SD image opened: %s\n", images.sd.c_str());
+    if (!images.emmc.empty()) printf("[emu] Combined eMMC opened: %s\n", images.emmc.c_str());
+    if (!images.boot0.empty()) printf("[emu] BOOT0 image opened: %s\n", images.boot0.c_str());
+    if (!images.boot1.empty()) printf("[emu] BOOT1 image opened: %s\n", images.boot1.c_str());
+    if (!images.rawnand.empty())
+        printf("[emu] GPP rawnand opened (%zu parts): %s\n",
+               state.storage.gpp.parts(), images.rawnand.c_str());
+    printf("[storage] %s\n", images.overlay
+           ? "Disposable writes in RAM (base images opened read-only)"
+           : "Direct writes to mounted images");
+
+    // With no image the slot starts empty. The config window can still
+    // insert a blank card and exercise the existing card-detect path.
+    if (!state.storage.sd.backed() && state.sd_inserted.load()) {
         state.sd_inserted = false;
         printf("[emu] No SD image: the SD slot is empty\n");
-    }
-    if (boot0_path) {
-        state.emmc_boot0_fd = open(boot0_path, O_RDWR | O_BINARY);
-        if (state.emmc_boot0_fd < 0) perror("[emu] Failed to open BOOT0 image");
-        else printf("[emu] BOOT0 image opened: %s\n", boot0_path);
-    }
-    if (rawnand_prefix) {
-        for (int i = 0; i < 16; i++) {
-            char path[512];
-            snprintf(path, sizeof(path), "%s.%02d", rawnand_prefix, i);
-            int fd = open(path, O_RDWR | O_BINARY);
-            if (fd >= 0) {
-                state.emmc_gpp_fds.push_back(fd);
-                // printf("[emu] rawnand part %02d opened: %s\n", i, path);
-            } else {
-                break;
-            }
-        }
-        if (!state.emmc_gpp_fds.empty()) {
-            printf("[emu] GPP rawnand opened (%zu parts starting with %s.00)\n", 
-                   state.emmc_gpp_fds.size(), rawnand_prefix);
-        }
     }
 
     // Setup ARM emulation. Hold on to the payload buffer in EmuState so the

@@ -16,6 +16,7 @@
  */
 
 #include <unicorn/unicorn.h>
+#include "t210/block_image.h"
 #include "t210/dc_color.h"
 #include "t210/dc_timing.h"
 #include "t210/joycon_rail.h"
@@ -380,11 +381,8 @@ struct EmuState {
     uint16_t sdmmc4_trnmod = 0;
     uint64_t sdmmc4_adma_addr = 0;
 
-    // File-backed storage
-    int sd_fd = -1;
-    int emmc_boot0_fd = -1;
-    int emmc_boot1_fd = -1;
-    std::vector<int> emmc_gpp_fds;
+    // Mounted media and session writes survive controller and guest resets.
+    StorageImages storage;
     uint32_t emmc_partition = 0; // 0=GPP, 1=BOOT0, 2=BOOT1
     
     // Command state tracking

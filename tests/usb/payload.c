@@ -13,6 +13,8 @@
  *   3  the USB2 controller again, as a HID gadget: after the report
  *      descriptor and SET_IDLE it sends three interrupt IN reports
  *   4  scenario 1 with the disk write-protected
+ *   5  scenario 1 backed by the disposable SDMMC1 image from run.sh,
+ *      with guest writes in both ranges the host compares
  *
  * Either way the gadget answers the standard requests and GET_MAX_LUN, then
  * the Bulk-Only Transport: INQUIRY, TEST UNIT READY, REQUEST SENSE, READ
@@ -93,6 +95,43 @@ static void copy(u32 dst, const u8 *src, u32 n) {
 static void zero(u32 dst, u32 n) {
     for (u32 i = 0; i < n; i += 4)
         REG(dst + i) = 0;
+}
+#endif
+
+#if SCENARIO == 5
+#define SDMMC1(off) REG(0x700B0000u + (off))
+
+/* Multi-block SDMA, CMD18 or CMD25 with automatic CMD12. The emulated
+ * controller completes synchronously. Discard cached bytes before reads. */
+static void sd_transfer(int read, u32 lba, u32 count) {
+    u32 addr = DISK + lba * 512;
+    if (read)
+        zero(addr, count * 512);
+    SDMMC1(0x30) = 0xFFFFFFFFu;                 /* clear interrupt status */
+    SDMMC1(0x58) = addr;
+    SDMMC1(0x5C) = 0;
+    SDMMC1(0x04) = (count << 16) | 0x7200;     /* 512 KiB boundary, 512 bytes */
+    SDMMC1(0x08) = lba;
+    SDMMC1(0x0C) = ((read ? 18u : 25u) << 24) | (0x3Au << 16) | (read ? 0x37 : 0x27);
+    if ((SDMMC1(0x30) & 0xFFFF8003u) != 3)
+        finish("usb test: FAIL SDMMC1 transfer\n");
+}
+
+static void prepare_sd(void) {
+    sd_transfer(1, 0, DISK_LBAS);
+    for (u32 i = 0; i < DISK_LBAS * 512; i += 4)
+        if (REG(DISK + i) != 0x20202020u)
+            finish("usb test: FAIL expected the disposable SD test image\n");
+
+    /* Each host read must merge two changed sectors with untouched ones.
+     * The RAM copy supplies the expected CRCs before READ(10) reloads it. */
+    const u32 starts[] = {5, 379};
+    for (u32 n = 0; n < 2; n++) {
+        u32 offset = starts[n] * 512;
+        for (u32 i = 0; i < 2 * 512; i += 4)
+            REG(DISK + offset + i) = offset + i;
+        sd_transfer(0, starts[n], 2);
+    }
 }
 #endif
 
@@ -578,6 +617,10 @@ static void bot(void) {
                  * go on to the next one after a full-sized packet. */
                 if (bad)
                     status = 1;
+#if SCENARIO == 5
+                if (!bad && cnt)
+                    sd_transfer(1, lba, cnt);
+#endif
                 for (u32 off = 0; !bad && off < want; off += 32768) {
                     u32 n = want - off > 32768 ? 32768 : want - off;
                     if (bulk(1, DISK + lba * 512 + off, n) != (int)n)
@@ -594,6 +637,10 @@ static void bot(void) {
             }
             sent = bulk(0, DISK + lba * 512, want);
             status = sent != want;
+#if SCENARIO == 5
+            if (!status && cnt)
+                sd_transfer(0, lba, cnt);
+#endif
             puts_("usb test: WRITE(10) blocks ");
             putdec(lba);
             putc_('-');
@@ -626,8 +673,12 @@ static void bot(void) {
 
 __attribute__((section(".text.start"), noreturn))
 void _start(void) {
+#if SCENARIO == 5
+    prepare_sd();
+#else
     for (u32 i = 0; i < DISK_LBAS * 512; i++)
         B(DISK + i) = (u8)((i * 7) ^ (i >> 9));
+#endif
     puts_("usb test: disk crc32 first ");
     puthex(crc32(DISK, 64 * 512));
     puts_(" last ");

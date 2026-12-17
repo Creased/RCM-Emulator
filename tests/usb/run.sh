@@ -123,6 +123,28 @@ st=$(run 4 "$DIR/payload_4.bin" --usb-host)
 check_host "$DIR/out_4.log" "write-protected disk" ro
 [ "$st" -eq 0 ] || { echo "  FAIL  write-protected disk: emulator exit $st"; fail=1; }
 
+# A synthetic 384-sector card filled with spaces in isolated.sh's temporary
+# directory. The guest changes blocks 5-6 and 379-380 before enumeration.
+printf '%*s' "$((384 * 512))" '' > overlay.ref && cp overlay.ref overlay.img || exit 1
+st=$(run 5 "$DIR/payload_5.bin" --usb-host --sd "$test_work/overlay.img" --overlay)
+log=$DIR/out_5.log
+check_host "$log" "SD overlay"
+# Independent CRC32s for the space-filled ranges with each changed word
+# replaced by its little-endian byte offset from the start of the disk.
+expect "$log" 'read blocks 0-63 (crc32 93679989): matches the SD image' \
+    "SD overlay: host sees guest writes in the first 64 blocks"
+expect "$log" 'read blocks 376-383 (crc32 3351DCE0): matches the SD image' \
+    "SD overlay: host sees guest writes in the last 8 blocks"
+expect "$log" 'read back: the same data, matches the SD image' \
+    "SD overlay: host compares the writeback with the overlay"
+if cmp -s overlay.ref overlay.img; then
+    echo "  ok    SD overlay: base image unchanged"
+else
+    echo "  FAIL  SD overlay: base image changed"
+    fail=1
+fi
+[ "$st" -eq 0 ] || { echo "  FAIL  SD overlay: emulator exit $st"; fail=1; }
+
 st=$(run 3 "$DIR/payload_3.bin" --usb-host)
 log=$DIR/out_3.log
 expect "$log" 'configuration 1: HID (EP 81 IN, interrupt every 4)' "HID gadget: configuration parsed"

@@ -48,7 +48,7 @@ slow or destructive.
   fuses, SD insertion, the USB host) from a side window. See [Live hardware tweaks](#live-hardware-tweaks).
 - Inspect each Tegra UART port (TX history) and inject keystrokes into the
   payload's RX FIFO from a separate console window. See [UART console](#uart-console).
-- Read real eMMC (embedded MMC) dumps (`BOOT0`, multi-part `rawnand.bin.NN`)
+- Read [combined or separate eMMC dumps](#emmc-images-and-disposable-writes)
   and decrypt them with XTS-AES-128 (XEX-based Tweaked-codebook with ciphertext
   stealing) against keys from `prod.keys`.
 - Serve a real FAT32 SD image to the payload (`--sd sd.img`). Without one the
@@ -79,6 +79,34 @@ ldd rcm_emu | grep unicorn      # prints nothing when the static one is in
 docker build -t rcm-emulator .
 docker run --rm -v "$(pwd):/work" rcm-emulator
 ```
+
+### eMMC images and disposable writes
+
+**By default, guest writes modify the mounted files.** Use `--overlay` to
+open every SD and eMMC image read-only, including an automatically discovered
+`sd.img`. The emulator keeps changed 512-byte sectors in RAM, so memory use
+grows with the number of sectors changed. The guest and USB readback see the
+same changes across guest reboots. Closing the emulator discards them.
+
+```bash
+./rcm_emu payload.bin --overlay --sd sd.img --emmc emmc.img
+./rcm_emu payload.bin --overlay --boot0 BOOT0 --boot1 BOOT1 --rawnand rawnand.bin
+```
+
+The first command uses one raw image with 4 MiB of BOOT0 at offset 0,
+4 MiB of BOOT1 at 4 MiB and the general-purpose partition (GPP) from
+8 MiB to the end of the file. The GPP must contain at least one sector.
+
+The second command uses separate files. Each partition is optional.
+`--rawnand rawnand.bin` takes either a single GPP file or the common
+prefix of consecutive parts `rawnand.bin.00`, `rawnand.bin.01`, and so on.
+Parts can have different lengths. Omitted boot partitions read as blank,
+and an omitted GPP provides a synthetic partition table.
+
+Use whole 512-byte sectors in all files and at most 4 MiB per standalone
+boot image. Startup rejects missing files, gaps, duplicate mounts, a GPP
+file alongside split parts with the same prefix, and any combination of
+`--emmc` with separate eMMC inputs. Only raw images are supported.
 
 ### Build an SD image
 
@@ -228,7 +256,8 @@ initialisation.
 ## Tests
 
 ```bash
-make test                                   # CPU, SE, USB, display and Joy-Cons (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test                                   # CPU, SE, USB, storage, display and Joy-Cons (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test-storage                           # Host block image tests and SDMMC guest on disposable media
 make test-display                           # Just the display guests and host timing/color tests
 tests/hwtest/build.sh build-hwtest          # build hwtest-rcm (+ gcc-aarch64-linux-gnu)
 tests/hwtest/run.sh ./rcm_emu build-hwtest/hwtest-rcm/build/hwtest.bin
@@ -243,7 +272,11 @@ additional input files. Logs stay under `tests/`.
   exceptions and timer interrupts. The stock kernel guest also tests PSCI.
   The portable variant assigns PPI 27 to Group 1 and sets the priority mask
   at EL3 so it can test the timer without EL3 firmware.
-- **SE and USB** check crypto vectors, USB mass storage, HID and NBD.
+- **SE and USB** check crypto vectors, USB mass storage (including SD overlay
+  readback), HID and NBD.
+- **[Storage](tests/storage/)** checks image selection, partition bounds,
+  large offsets, split transfers, partial DMA writes and guest resets.
+  SHA-256 checks cover both disposable and direct writes to generated images.
 - **Display** compares all pixels of six stock frames, six with explicit
   display startup and VIC configuration, and two with CPU-written tiled
   input. Portable cases 3–5 also check raw VIC output before scanout.
@@ -472,7 +505,10 @@ is attached, `UART` and `UARTFILE` log a warning and skip injection.
 | `--joycon`            | `none`, `left`, `right`, `both` | Attach wired controllers at startup. Defaults to `none`. |
 | `--display-diagnostics` | None | Enable [display setup warnings and timed head A status](#display-timing-and-color). |
 | `--boot0`             | `BOOT0`       | eMMC BOOT0 partition file (SDMMC4).                       |
-| `--rawnand`           | `rawnand.bin` | eMMC GPP partition prefix (auto-detects `.00`, `.01`, …). |
+| `--boot1`             | `BOOT1`       | eMMC BOOT1 partition file (SDMMC4). |
+| `--rawnand`           | `rawnand.bin` | A raw GPP file or split dump prefix (`.00`, `.01`, …). |
+| `--emmc`              | `emmc.img`    | A [combined raw image](#emmc-images-and-disposable-writes) containing BOOT0, BOOT1 and the GPP. |
+| `--overlay`           | None          | Keep SD and eMMC writes in RAM until exit. Default writes go to the mounted files. |
 | `--prod-keys`         | `prod.keys`   | Override BIS keys from a Lockpick-style key file.         |
 | `--oem`               | `erista` \| `mariko` | Switch SoC generation. Drives `APB_MISC_GP_HIDREV` so Hekate's `h_cfg.t210b01` matches and pkg1 identification skips the right OEM header. Default `erista`. |
 | `--bt-radio`          | `healthy` \| `faulty` \| `absent` | Broadcom CYW4356 behaviour on UART-D. `healthy` powers up on the `BT_REG_ON` edge, holds `BT_HOST_WAKE` high, asserts `RTS_N` and answers HCI; `faulty` reproduces the 2110-1118 console (module fitted, never leaves POR); `absent` additionally leaves `BT_UART_RXD` in a break condition. Overrides `[bluetooth] radio` in the ini. Default `healthy`. |

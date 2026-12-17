@@ -634,6 +634,9 @@ void build_ui(EmuState *state) {
     }
 
     if (ImGui::CollapsingHeader("Storage")) {
+        ImGui::TextWrapped("%s", state->storage.overlay()
+            ? "SD and eMMC writes stay in RAM until exit."
+            : "Writes go directly to mounted SD and eMMC images.");
         bool ins = state->sd_inserted.load();
         if (ImGui::Checkbox("SD card inserted", &ins)) {
             state->sd_inserted.store(ins);
