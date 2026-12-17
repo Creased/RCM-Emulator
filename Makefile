@@ -169,6 +169,9 @@ tests/se/payload.bin: tests/se/payload.c tests/se/vectors.h tests/se/link.ld
 tests/dma/bus: tests/dma/bus.cpp t210/dma_bus.o t210/dma_bus.h t210/memory_map.h
 	$(CXX) $(CXXFLAGS) -o $@ $< t210/dma_bus.o
 
+tests/dma/audio: tests/dma/audio.cpp t210/adma.o t210/dma_bus.o t210/memory_map.h
+	$(CXX) $(CXXFLAGS) -o $@ $< t210/adma.o t210/dma_bus.o
+
 tests/gpu/memory: tests/gpu/memory.cpp t210/gpu_memory.o t210/dma_bus.o
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
@@ -243,8 +246,9 @@ test-bpmp: $(OUTPUT) tests/bpmp/events $(BPMP_PAYLOADS)
 	./tests/bpmp/events
 	sh tests/bpmp/run.sh ./$(OUTPUT) tests/bpmp
 
-test-dma: $(OUTPUT) tests/dma/bus tests/dma/sdmmc.bin $(USB_PAYLOADS)
+test-dma: $(OUTPUT) tests/dma/bus tests/dma/audio tests/dma/sdmmc.bin $(USB_PAYLOADS)
 	./tests/dma/bus
+	./tests/dma/audio
 	sh tests/dma/run.sh ./$(OUTPUT) tests/dma
 	sh tests/usb/run.sh ./$(OUTPUT) tests/usb
 
@@ -322,6 +326,7 @@ clean:
 	      tests/storage/payload.elf tests/storage/payload.bin tests/storage/out.log \
 	      tests/storage/block_image tests/storage/block_image.d \
 	      tests/dma/bus tests/dma/bus.d tests/dma/sdmmc.elf tests/dma/sdmmc.bin tests/dma/out.log \
+	      tests/dma/audio tests/dma/audio.d \
 	      $(WIFI_HOST) $(WIFI_HOST:%=%.d) tests/wifi/payload.bin tests/wifi/out_*.log \
 	      $(BPMP_PAYLOADS) $(BPMP_PAYLOADS:.bin=.elf) tests/bpmp/events tests/bpmp/events.d tests/bpmp/out.log \
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \

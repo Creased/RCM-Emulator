@@ -11,6 +11,8 @@
 #include "bpmp.h"
 #include "ccplex.h"
 #include "adsp.h"
+#include "adma.h"
+#include "audio_sink.h"
 #include "pcie.h"
 #include "gic.h"
 #include "gpu.h"
@@ -31,7 +33,6 @@
 #include <memory>
 #include <unistd.h>
 #include <vector>
-#include <SDL2/SDL.h>
 
 #define BIT(n) (1U << (n))
 
@@ -4248,225 +4249,102 @@ static void vic_write(EmuState *state, uint64_t addr, uint32_t val) {
     vic_compose(state);
 }
 
-// ==================== APE audio hub: I2S, ADMAIF, ADMA ====================
-//
-// hwtest's speaker probe drives a real tone through this path, so all three
-// blocks needed a model. They were previously stubs returning 0, which made
-// the probe print nonsense - I2S_TIMING reading back 0 turns
-// "64 bclk/frame, fs 23437 Hz" into "2 bclk/frame, fs 750000 Hz" - and the
-// ADMAIF page was not dispatched at all, so a quarter of a million PIO
-// sample writes each fell through to the write-chain's logging arm.
-//
-// Write-back is the right default here: every register hwtest reads back is
-// one it wrote itself (I2S_CTRL, I2S_TIMING, the CIF and FIFO_CTRL words),
-// and reporting what was programmed is exactly what the real block does.
+// ==================== APE audio hub ====================
 
-static uint32_t i2s_read(EmuState *state, uint64_t addr) {
-  (void)state;
-  // Read back what the payload programmed. mmio_regs is populated by the
-  // write hook before dispatch, so this needs no state of its own.
+static constexpr uint32_t AdmaifTx = 0x300, AdmaifStride = 0x40;
+static constexpr unsigned AdmaifChannels = 10;
+static constexpr uint32_t I2s1Mux = 0x840; // ADMAIF1..10 occupy bits 0..9.
+static std::vector<int16_t> pio_samples;
+static bool pio_truncated = false;
+
+static uint32_t i2s_read(uint64_t addr) {
+  uint32_t offset = (addr - I2S_BASE) % 0x100;
+  if (offset == 0x04 || offset == 0x44 || offset == 0x84)
+    return 0; // RX, TX and common soft reset self-clear.
   return mmio_regs.get(addr);
 }
 
-static void i2s_write(EmuState *state, uint64_t addr, uint32_t val) {
-  (void)state;
-  (void)addr;
-  (void)val;
-  // The write hook already cached the value in mmio_regs; nothing else to do.
+static uint32_t admaif_read(uint64_t addr) {
+  uint32_t offset = uint32_t(addr - ADMAIF_BASE);
+  if (offset == 0x704 || offset == 0x744)
+    return 0; // global reset and FIFO full for the synchronous PIO path
+  bool rx = offset < AdmaifChannels * AdmaifStride;
+  bool tx = offset >= AdmaifTx && offset < AdmaifTx + AdmaifChannels * AdmaifStride;
+  if ((rx || tx) && (offset % AdmaifStride) == 4)
+    return 0; // per-channel reset
+  return mmio_regs.get(addr);
 }
 
-// ADMAIF + AXBAR. Two offsets carry behaviour, the rest is write-back:
-//
-//   +0x32C  TX channel 0 FIFO_WRITE - the PIO sample port. Accept and drop.
-//           This MUST be silent: it is written ~224k times per run.
-//   +0x744  TX ACIF FIFO_FULL - the flag the sample loop spins on. Bit 0
-//           must stay clear or hwtest burns 200,001 reads per sample before
-//           giving up, i.e. ~45 billion reads for one melody.
-//
-// Soft-reset registers read back 0 because the payload polls them until they
-// self-clear (bdk's usual "write 1, wait for 0" handshake).
-static uint32_t admaif_read(EmuState *state, uint64_t addr) {
-  (void)state;
-  uint32_t offset = (uint32_t)(addr - ADMAIF_BASE);
-  switch (offset) {
-  case 0x704:            // global soft reset - completed
-  case 0x744:            // TX ACIF FIFO_FULL - never full, so PIO never spins
-    return 0;
-  default:
-    return mmio_regs.get(addr);
-  }
+static uint32_t pio_rate() {
+  unsigned slots = 2 * ((mmio_regs.get(I2S_BASE + 0xA4, 31) & 0x7FF) + 1);
+  // hwtest programs PLLA_OUT0 at 120 MHz and divides it by 80.
+  return 1500000 / slots;
 }
 
-// Captured PIO audio. Every word the payload pushes into the FIFO is a whole
-// stereo frame - low 16 bits left, high 16 bits right, per the CIF's UNPACK16
-// - so the capture is already interleaved PCM and needs only a header.
-//
-// This exists because "the probe reached its verdict" and "the console made
-// the right noise" are different claims, and only one of them can be checked
-// by reading registers. Writing the samples out means the tone an emulated
-// run produces can actually be listened to, and measured, the same way a
-// line-in capture of the real console is.
-static std::vector<int16_t> audio_pcm;
-static bool audio_pcm_full = false;
-
-// 4 M frames is ~3 minutes at this rate: far more than any test tone, and
-// bounded so a runaway payload cannot eat memory.
-static const size_t AUDIO_PCM_MAX_FRAMES = 4u * 1024u * 1024u;
-
-// Playback on the host sound card.
-//
-// The take is played AFTER it is complete, not streamed while it is produced.
-// That is deliberate. The emulator does not generate samples anywhere near a
-// steady rate - a phrase arrives in a burst, then generation stalls entirely
-// while the payload talks to the codec over I2C between phrases - so a live
-// stream underruns wherever the producer falls behind the sound card, which
-// is heard as flicker. Queueing the finished buffer in one go removes the
-// producer from the timing path completely: SDL has every sample before the
-// first one is played, so it cannot run dry.
-//
-// The cost is latency - the melody is heard once the payload has finished
-// writing it - which for a test tone is a fair trade for hearing it cleanly.
-//
-// An absent or unusable device (headless CI, no sound server) is not an
-// error: playback is skipped and the WAV is still written, so a run never
-// fails for want of speakers.
-static SDL_AudioDeviceID audio_dev = 0;
-
-static uint32_t audio_rate_hz(void) {
-  uint32_t timing = mmio_regs.count(I2S_BASE + 0xA4)
-                        ? (mmio_regs[I2S_BASE + 0xA4] & 0x7FFu) : 31u;
-  uint32_t frame = 2u * (timing + 1u);
-  return frame ? (1500000u / frame) : 23437u;
-}
-
-static void audio_play_take(void) {
-  if (audio_pcm.empty() || getenv("RCM_EMU_NO_AUDIO"))
-    return;
-
-  if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
-    printf("[audio] no audio subsystem (%s) - WAV only\n", SDL_GetError());
-    return;
-  }
-
-  SDL_AudioSpec want{}, have{};
-  want.freq     = (int)audio_rate_hz();
-  want.format   = AUDIO_S16SYS;
-  want.channels = 2;
-  want.samples  = 4096;
-  want.callback = nullptr;    // queue-driven, no callback
-
-  // No ALLOW_ANY_CHANGE: SDL_QueueAudio does not convert, so a device opened
-  // at a different rate or format would replay the take at the wrong pitch.
-  // Better to fail and keep the WAV than to play something misleading.
-  // One device at a time: a new take replaces the one still playing
-  // instead of leaking a device per take.
-  if (audio_dev) {
-    SDL_CloseAudioDevice(audio_dev);
-    audio_dev = 0;
-  }
-  audio_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
-  if (!audio_dev) {
-    printf("[audio] no device (%s) - WAV only\n", SDL_GetError());
-    return;
-  }
-
-  SDL_QueueAudio(audio_dev, audio_pcm.data(),
-                 (Uint32)(audio_pcm.size() * sizeof(int16_t)));
-  SDL_PauseAudioDevice(audio_dev, 0);
-  printf("[audio] playing %.2f s on the host at %d Hz stereo\n",
-         (double)(audio_pcm.size() / 2) / (double)have.freq, have.freq);
-  fflush(stdout);
-
-  // Deliberately does NOT wait for playback to finish. This runs on the
-  // emulation thread, so blocking here freezes the whole emulator for the
-  // length of the take - nearly ten seconds for hwtest's melody - during
-  // which the window stops repainting and Windows paints it as hung. The
-  // whole buffer is already queued, so SDL drains it in the background
-  // while emulation carries on, and the device is left open for it.
-}
-
-
-static void audio_write_wav(void) {
-  if (audio_pcm.empty())
-    return;
-
-  // The frame length the payload programmed decides the rate: I2S_TIMING
-  // holds the per-channel bit count minus one, so a frame is 2 x (cnt + 1)
-  // bit clocks and fs = bclk / that. hwtest drives BCLK at PLLA_OUT0 / 80 =
-  // 1.5 MHz, which with its TIMING of 31 gives 23437.5 Hz - the real rate,
-  // and the one its note table is computed against. Falling back to a
-  // nominal 48 kHz would replay the melody at twice the intended pitch.
-  uint32_t timing = mmio_regs.count(I2S_BASE + 0xA4)
-                        ? (mmio_regs[I2S_BASE + 0xA4] & 0x7FFu) : 31u;
-  uint32_t frame = 2u * (timing + 1u);
-  uint32_t rate  = frame ? (1500000u / frame) : 23437u;
-
-  const char *path = "last_audio.wav";
-  FILE *f = fopen(path, "wb");
-  if (!f) {
-    printf("[audio] could not open %s\n", path);
-    return;
-  }
-
-  uint32_t data_bytes = (uint32_t)(audio_pcm.size() * sizeof(int16_t));
-  uint32_t byte_rate  = rate * 2u * 2u;   // stereo, 16-bit
-  auto u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
-  auto u16 = [&](uint16_t v) { fwrite(&v, 2, 1, f); };
-
-  fwrite("RIFF", 1, 4, f); u32(36 + data_bytes); fwrite("WAVE", 1, 4, f);
-  fwrite("fmt ", 1, 4, f); u32(16); u16(1); u16(2);
-  u32(rate); u32(byte_rate); u16(4); u16(16);
-  fwrite("data", 1, 4, f); u32(data_bytes);
-  fwrite(audio_pcm.data(), 1, data_bytes, f);
-  fclose(f);
-
-  printf("[audio] wrote %s: %zu frames, %u Hz stereo%s\n", path,
-         audio_pcm.size() / 2, rate,
-         audio_pcm_full ? " (truncated)" : "");
-  fflush(stdout);
-  audio_play_take();          // buffer is complete: safe to play it straight
-  audio_pcm.clear();
-  audio_pcm_full = false;
-}
-
-static void admaif_write(EmuState *state, uint64_t addr, uint32_t val) {
-  (void)state;
-  uint32_t offset = (uint32_t)(addr - ADMAIF_BASE);
-  if (offset == 0x32C) {
-    // One packed word = one stereo frame. Record it rather than dropping it.
-    if (audio_pcm.size() / 2 < AUDIO_PCM_MAX_FRAMES) {
-      audio_pcm.push_back((int16_t)(val & 0xFFFF));          // left
-      audio_pcm.push_back((int16_t)((val >> 16) & 0xFFFF));  // right
+static void admaif_write(uint64_t addr, uint32_t val) {
+  uint32_t offset = uint32_t(addr - ADMAIF_BASE);
+  if (offset == AdmaifTx + 0x2C) {
+    // hwtest supplies one packed 16-bit stereo frame per write.
+    if (pio_samples.size() / 2 < AUDIO_PCM_MAX_FRAMES) {
+      pio_samples.push_back(int16_t(val & 0xFFFF));
+      pio_samples.push_back(int16_t(val >> 16));
     } else {
-      audio_pcm_full = true;
+      pio_truncated = true;
     }
-    return;
+  } else if (offset == AdmaifTx && !(val & 1) && !pio_samples.empty()) {
+    audio_output(pio_samples.data(), pio_samples.size() / 2, pio_rate(), pio_truncated);
+    pio_samples.clear();
+    pio_truncated = false;
   }
-  if (offset == 0x300 && val == 0) {
-    // TX channel disabled: the payload has finished feeding the port, so the
-    // take is complete. Write it out and play it. Doing this here rather
-    // than at exit means a run killed on its time budget still produces
-    // both the file and the sound.
-    audio_write_wav();
-    return;
-  }
-  // Everything else is left in mmio_regs by the write hook.
 }
 
-// ADMA. hwtest resets the block and sets GLOBAL_CMD, then feeds the FIFO by
-// PIO and never starts a channel, so only the soft-reset read-back matters.
-static uint32_t adma_read(EmuState *state, uint64_t addr) {
-  (void)state;
-  uint32_t offset = (uint32_t)(addr - ADMA_BASE);
-  if (offset == 0xC04)   // global soft reset - completed
+static uint32_t i2s_rate() {
+  // PLLA and both U7.1 dividers feed the I2S1 bit clock on Odin.
+  // TIMING holds the per-channel slot length minus one.
+  uint32_t src = mmio_regs.get(CLK_RST_BASE + 0x1D8);
+  uint32_t pll = mmio_regs.get(CLK_RST_BASE + 0xB0);
+  uint32_t m = pll & 0xFF, n = (pll >> 8) & 0xFF, p = (pll >> 20) & 31;
+  constexpr uint8_t post_dividers[] = {1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 30, 32};
+  if ((src >> 29) || !(pll & BIT(30)) || (pll & BIT(25)) || !m || p >= sizeof(post_dividers))
     return 0;
-  return mmio_regs.get(addr);
+  uint32_t out = mmio_regs.get(CLK_RST_BASE + 0xB4);
+  uint32_t pll_ref = 38400000u >> ((mmio_regs.get(CLK_RST_BASE + 0x050) >> 26) & 3);
+  int64_t gain = n * 8192;
+  if (mmio_regs.get(CLK_RST_BASE + 0x5D8) & BIT(26))
+    gain += 4096 + int16_t(mmio_regs.get(CLK_RST_BASE + 0xB8));
+  if (gain <= 0)
+    return 0;
+  uint32_t slots = 2 * ((mmio_regs.get(I2S_BASE + 0xA4) & 0x7FF) + 1);
+  uint64_t div = 8192ULL * m * post_dividers[p] *
+                 (((out >> 8) & 0xFF) + 2) * ((src & 0xFF) + 2) * slots;
+  uint64_t rate = (4 * uint64_t(pll_ref) * gain + div / 2) / div;
+  return rate >= 8000 && rate <= 192000 ? uint32_t(rate) : 0;
 }
 
-static void adma_write(EmuState *state, uint64_t addr, uint32_t val) {
-  (void)state;
-  (void)addr;
-  (void)val;
+static AdmaPlayback adma_route() {
+  uint32_t mux = mmio_regs.get(ADMAIF_BASE + I2s1Mux);
+  if (!mux || mux >= BIT(AdmaifChannels) || (mux & (mux - 1)) ||
+      mmio_regs.get(ADMAIF_BASE + I2s1Mux + 0x200) ||
+      mmio_regs.get(ADMAIF_BASE + I2s1Mux + 0x400) ||
+      !(mmio_regs.get(ADMAIF_BASE + 0x700) & 1) ||
+      !(mmio_regs.get(I2S_BASE + 0x80) & 1) || !(mmio_regs.get(I2S_BASE) & 1))
+    return {};
+  unsigned request = 1;
+  while (mux >>= 1)
+    ++request;
+  uint64_t tx = ADMAIF_BASE + AdmaifTx + (request - 1) * AdmaifStride;
+  uint32_t cif = mmio_regs.get(tx + 0x20);
+  // CIF packs two 16-bit client samples into each 32-bit DMA word.
+  constexpr uint32_t layout = BIT(30) | 0x00113300;
+  constexpr uint32_t layout_mask = (3u << 30) | 0x00FFFF00;
+  if (!(mmio_regs.get(tx) & 1) || (cif & layout_mask) != layout)
+    return {};
+  return {request, i2s_rate()};
+}
+
+void audio_tick(EmuState *state) {
+  if (adma_active())
+    adma_tick(state->dma, state->emu_usec, adma_route());
 }
 
 // ==================== ACTMON (Activity Monitor) ====================
@@ -4833,11 +4711,14 @@ uint32_t mmio_bus_read(EmuState *state, uint64_t address, unsigned size) {
   if (address >= FLOW_CTLR_BASE && address < FLOW_CTLR_BASE + FLOW_CTLR_SIZE)
     return flow_read(state, address);
   if (address >= I2S_BASE && address < I2S_BASE + I2S_SIZE)
-    return i2s_read(state, address);
+    return i2s_read(address);
   if (address >= ADMAIF_BASE && address < ADMAIF_BASE + ADMAIF_SIZE)
-    return admaif_read(state, address);
-  if (address >= ADMA_BASE && address < ADMA_BASE + ADMA_SIZE)
-    return adma_read(state, address);
+    return admaif_read(address);
+  if (address >= ADMA_BASE && address < ADMA_BASE + ADMA_SIZE) {
+    audio_tick(state);
+    uint32_t value;
+    return adma_read(uint32_t(address - ADMA_BASE), value) ? value : mmio_regs.get(address);
+  }
   if (address >= RTC_BASE && address < RTC_BASE + RTC_SIZE)
     return rtc_read(state, address);
   // I²C2 / BH1730 ambient light sensor (slave 0x29).
@@ -5003,6 +4884,14 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
     pcie_write(state, address, val, size);
     return;
   }
+  // Advance the old route before applying an audio clock or route change.
+  if ((address >= ADMAIF_BASE && address < I2S_BASE + I2S_SIZE) ||
+      (address >= CLK_RST_BASE && address < CLK_RST_BASE + CLK_RST_SIZE) ||
+      (address >= ADMA_BASE && address < ADMA_BASE + ADMA_SIZE))
+    audio_tick(state);
+  if (address >= ADMA_BASE && address < ADMA_BASE + ADMA_SIZE &&
+      adma_write(uint32_t(address - ADMA_BASE), val, state->emu_usec))
+    return;
   mmio_regs[address] = val; // read-back cache for the simple registers
 
   if (address >= ICTLR_BASE && address < ICTLR_BASE + ICTLR_SIZE) {
@@ -5051,11 +4940,11 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
              address < SOC_THERM_BASE + SOC_THERM_SIZE) {
     soc_therm_write(state, address, val);
   } else if (address >= I2S_BASE && address < I2S_BASE + I2S_SIZE) {
-    i2s_write(state, address, val);
+    // I2S setup registers use the cache above.
   } else if (address >= ADMAIF_BASE && address < ADMAIF_BASE + ADMAIF_SIZE) {
-    admaif_write(state, address, val);
+    admaif_write(address, val);
   } else if (address >= ADMA_BASE && address < ADMA_BASE + ADMA_SIZE) {
-    adma_write(state, address, val);
+    // Unmodeled ADMA registers use the cache above.
   } else if (address >= RTC_BASE && address < RTC_BASE + RTC_SIZE) {
     rtc_write(state, address, val);
   } else if (address >= I2C2_BASE && address < I2C2_BASE + I2C2_SIZE) {
@@ -5424,8 +5313,9 @@ void mmio_soft_reset(EmuState *state, bool power_cycle, bool lp0) {
   for (auto &d : actmon_dev)
     d = ActmonDev();
   actmon_glb_period = 0;
-  audio_pcm.clear();
-  audio_pcm_full = false;
+  adma_reset();
+  pio_samples.clear();
+  pio_truncated = false;
 
   // Storage controllers. The images stay open; the eMMC is back in its user
   // area, as after CMD0.

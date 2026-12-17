@@ -5,6 +5,7 @@ tests/joycon/transport
 tests/storage/block_image
 tests/bpmp/events
 tests/dma/bus
+tests/dma/audio
 tests/gpu/memory
 tests/writes/pages
 tests/lp0/state

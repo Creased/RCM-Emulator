@@ -45,6 +45,8 @@ void display_tick(EmuState *state);
 void uart_tick(EmuState *state);
 // Sample the FTS4 interrupt pin after host input and at GPIO/I2C updates.
 void gpio_touch_tick(const EmuState *state);
+// Advance the ADMA playback clock and deliver any completed periods.
+void audio_tick(EmuState *state);
 
 // Sample VOL+ after an input change and service BPMP deadlines in guest time.
 void bpmp_sample_gpio(EmuState *state, bool clear = false);

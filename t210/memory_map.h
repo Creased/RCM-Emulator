@@ -188,9 +188,7 @@ constexpr uint64_t I2S_SIZE = 0x1000;
 constexpr uint64_t ADMAIF_BASE = 0x702D0000;
 constexpr uint64_t ADMAIF_SIZE = 0x1000;
 
-// ADMA, the audio DMA engine. hwtest resets and enables it but never runs a
-// channel (the tone goes in by PIO), so only the soft-reset handshake has to
-// be believable.
+// ADMA, the audio DMA engine. Linux uses cyclic playback channels.
 constexpr uint64_t ADMA_BASE = 0x702E2000;
 constexpr uint64_t ADMA_SIZE = 0x1000;
 

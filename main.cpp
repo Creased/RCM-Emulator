@@ -30,6 +30,7 @@
 #include "t210/bpmp.h"
 #include "t210/ccplex.h"
 #include "t210/adsp.h"
+#include "t210/adma.h"
 #include "t210/dock.h"
 #include "t210/memory_map.h"
 #include "t210/mmio.h"
@@ -293,6 +294,7 @@ static void run_other_cores(EmuState *state) {
     gpio_touch_tick(state);
     ccplex_run(state, state->emu_usec);
     adsp_run(state, state->emu_usec);
+    audio_tick(state);
 }
 
 static void refresh_display(EmuState &state) {
@@ -1076,6 +1078,7 @@ int main(int argc, char *argv[]) {
     console_window_shutdown();
     config_window_shutdown();
     sdl_display_shutdown();
+    adma_reset();
     adsp_reset();
     ccplex_reset(&state);   // close any A57 engines before freeing shared RAM
     uc_close(uc);
