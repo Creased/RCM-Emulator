@@ -218,6 +218,18 @@ VIC leaves the target untouched on a failed transfer. A scanout fault hides
 the affected window until the guest fixes the mapping. The memory controller
 can signal faults through GIC interrupt 109.
 
+## LP0 sleep and wake
+
+Set `PMC_SCRATCH0` bit 0, put the aligned ARM warmboot entry in
+`PMC_SCRATCH1`, enable `PMC_WAKE2_MASK` bit 19 and set `PMC_DPD_ENABLE` bit 0.
+The next Power press wakes the BPMP. A key held on entry must be released
+and pressed again. The script clock keeps advancing during sleep.
+
+The emulator has no BootROM. It enters a guest-provided ARM stub directly
+in retained IRAM or DRAM. The [LP0 test](tests/lp0/payload.c) illustrates
+the handoff. See [retained state](DESIGN.md#lp0-retention) for the reset
+boundary and device limitations.
+
 ## Tracking RAM writes
 
 Set `RCM_EMU_TRACK_WRITES=1` to track 4 KiB pages written by both Unicorn
@@ -367,6 +379,7 @@ make test                                   # All suites below (arm-none-eabi-gc
 make test-mmufault                          # CPU0 aborts with the MMU enabled (Unicorn 2.1+)
 make test-gpu                               # GMMU, GPFIFO copies and syncpoints on both SoCs
 make test-writes                            # Compare nine snapshots with write tracking off and on
+make test-lp0                               # Power wake, retention, masked and invalid resume cases
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets

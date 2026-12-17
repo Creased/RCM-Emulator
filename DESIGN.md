@@ -172,6 +172,28 @@ translation enables. A missing page suppresses the affected window for that
 frame. Scanout with translation runs at guest frame boundaries so headless
 execution and visible rendering raise the same faults.
 
+### LP0 retention
+
+PMC offset `0x24` bit 0 parks the processors. The [wake latch](t210/lp0.h)
+samples a new Power press as PMIC PWR_INT_N, event 51. A disabled event is
+consumed. A wake sets `WAKE2_STATUS` bit 19 (write one to clear), clears
+DPD_ENABLE and records reset reason 4. An invalid SCRATCH1 or missing
+SCRATCH0 warmboot flag stops the run with a diagnostic.
+
+| State | Behavior across LP0 |
+|---|---|
+| IRAM, DRAM, media and session overlays | Retained |
+| PMC scratch and wake masks, non-CPU power gates | Retained |
+| RTC, PMIC, guest time and script progress | Continue |
+| eMMC partition and card configuration | Retained while the host controller resets |
+| CPU power gates, GIC, timers, SMMU, GPU, display and USB controllers | Reset |
+| PCIe and synthetic Wi-Fi transport | Reset and require driver initialization |
+| BPMP | ARM supervisor mode with interrupts masked, IPL stack and SCRATCH1 entry |
+
+This models the [PMC wake sequence](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/apb/pmc/pmc.c)
+for a power-button wake. RTC alarms, other wake pins and BootROM processing
+of a packaged warmboot image are outside this path.
+
 ### Write tracking
 
 The [page tracker](t210/write_tracker.h) assigns increasing versions to

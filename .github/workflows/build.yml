@@ -83,6 +83,7 @@ jobs:
             tests/dma/out.log
             tests/gpu/out_*.log
             tests/writes/out_*.log
+            tests/lp0/out_*.log
             tests/wifi/out_*.log
             tests/se/out.log
             tests/usb/out_*.log

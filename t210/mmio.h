@@ -56,7 +56,11 @@ void     mmio_bus_write(EmuState *state, uint64_t addr, unsigned size,
 // `power_cycle`: the PMIC reset too (its register files return to their
 // seeds); otherwise only the SoC reset (PMC MAIN_RST) and the PMIC keeps
 // its rails.
-void mmio_soft_reset(EmuState *state, bool power_cycle);
+void mmio_soft_reset(EmuState *state, bool power_cycle, bool lp0 = false);
+
+// Poll PWR_INT_N while stopped. On wake reset the SoC and return the guest
+// warmboot entry. Zero means still asleep or no valid resume address.
+uint32_t pmc_lp0_poll(EmuState *state);
 
 // PMC power-partition state (APBDEV_PMC_PWRGATE_STATUS bit `part`).
 bool pmc_partition_on(int part);

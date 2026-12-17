@@ -310,7 +310,7 @@ void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
     uint64_t poll = s->emu_usec + 10000;
     bpmp_tick(s);
     if (events.gpio_enabled() || wake_irq) service_inputs(*s);
-    while (s->running && !s->reboot_requested && s->emu_usec < until &&
+    while (s->running && !s->reboot_requested && !s->lp0.sleeping && s->emu_usec < until &&
            !(wake_irq && events.irq() >= 0)) {
         uint64_t next = std::min(until, events.wake_deadline(wake_irq));
         if (!wake_irq && next == UINT64_MAX) break;
@@ -353,8 +353,40 @@ void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
         }
         service_inputs(*s);
     }
-    if (!s->running || s->reboot_requested)
+    if (!s->running || s->reboot_requested || s->lp0.sleeping)
         uc_emu_stop(s->uc);
+}
+
+// LP0 stops both processors. Only the always-on clock, buttons and script
+// advance. Poll the host in real time when no scripted event is pending.
+static void lp0_step(EmuState &state) {
+    uint64_t deadline = input_script_deadline();
+    if (deadline == UINT64_MAX)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    uint64_t next = std::min(state.emu_usec + 10000, deadline);
+    if (next > state.emu_usec) {
+        state.bpmp_slept_us += next - state.emu_usec;
+        state.emu_usec = next;
+    }
+    input_script_tick(state);
+    uint32_t entry = pmc_lp0_poll(&state);
+    if (!entry)
+        return;
+
+    // Warmboot code may have been replaced by another core or DMA.
+    auto *uc = state.uc;
+    bpmp_clock_reset();
+    state.writes.invalidate();
+    uc_ctl_remove_cache(uc, 0, 0x01000000);
+    uc_ctl_remove_cache(uc, IRAM_BASE, IRAM_BASE + IRAM_SIZE);
+    uc_ctl_remove_cache(uc, DRAM_BASE, DRAM_BASE + DRAM_WINDOW_SIZE);
+    uint32_t cpsr = 0x1D3, sp = IPL_STACK_ADDR, zero = 0;
+    uc_reg_write(uc, UC_ARM_REG_CPSR, &cpsr);
+    for (int reg = UC_ARM_REG_R0; reg <= UC_ARM_REG_R12; ++reg)
+        uc_reg_write(uc, reg, &zero);
+    uc_reg_write(uc, UC_ARM_REG_LR, &zero);
+    uc_reg_write(uc, UC_ARM_REG_SP, &sp);
+    uc_reg_write(uc, UC_ARM_REG_PC, &entry);
 }
 
 // ==================== Main ====================
@@ -763,6 +795,10 @@ int main(int argc, char *argv[]) {
                    cold ? "power cycle" : "SoC reset");
         }
 
+        if (state.lp0.sleeping && !state.paused) {
+            lp0_step(state);
+            continue;
+        }
         if (!state.paused) {
             uint32_t pc, cpsr;
             uc_reg_read(uc, UC_ARM_REG_PC, &pc);
@@ -905,7 +941,7 @@ int main(int argc, char *argv[]) {
             // still serviced once per full batch, as before.
             uint64_t batch_end = state.insn_count + BATCH_INSTRUCTIONS;
             uint64_t parked_left = BATCH_INSTRUCTIONS;
-            while (state.running && !state.paused &&
+            while (state.running && !state.paused && !state.lp0.sleeping &&
                    state.insn_count < batch_end) {
                 if (state.bpmp_halted) {
                     // The BPMP parked itself for good after handing off to
@@ -922,6 +958,7 @@ int main(int argc, char *argv[]) {
                     state.emu_usec += CPU0_QUANTUM_INSTRUCTIONS / 10;
                     state.bpmp_slept_us += CPU0_QUANTUM_INSTRUCTIONS / 10;
                     ccplex_run(&state, state.emu_usec);
+                    if (state.lp0.sleeping) break;
                     bpmp_tick(&state);
                     dock_tick(&state);
                     display_tick(&state);
@@ -946,10 +983,12 @@ int main(int argc, char *argv[]) {
                     state.running = false;
                     break;
                 }
+                if (state.lp0.sleeping) break;
                 // CPU0 catches up to the BPMP's clock.
                 bpmp_tick(&state);
                 if (state.reboot_requested.load()) break;
                 ccplex_run(&state, state.emu_usec);
+                if (state.lp0.sleeping) break;
                 dock_tick(&state);
                 display_tick(&state);
                 if (state.bpmp_events.gpio_enabled() && state.emu_usec >= state.gpio_input_us)
@@ -961,7 +1000,8 @@ int main(int argc, char *argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
-        refresh_display(state);
+        if (!state.lp0.sleeping)
+            refresh_display(state);
     }
 
     // Cleanup

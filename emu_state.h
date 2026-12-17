@@ -23,6 +23,7 @@
 #include "t210/dma_bus.h"
 #include "t210/joycon_rail.h"
 #include "t210/write_tracker.h"
+#include "t210/lp0.h"
 
 // Bluetooth radio behaviour, selected by `[bluetooth] radio=` in rcm_emu.ini
 // or `--bt-radio` on the command line. The Broadcom CYW4356 model in
@@ -336,6 +337,7 @@ struct EmuState {
     // Time keeps passing for CPU0; the BPMP executes nothing until reset.
     bool bpmp_halted = false;
     BpmpEvents bpmp_events;
+    Lp0State lp0;
     uint64_t gpio_input_us = UINT64_MAX;
 
     // Payload kept around for soft reboot (re-write to IRAM and reset PC).

@@ -3083,6 +3083,10 @@ void pmc_secure_scratch_write(unsigned n, uint32_t value) {
 
 void pmc_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t offset = (uint32_t)(addr - PMC_BASE);
+  if (offset == 0x14 || offset == 0x168) { // WAKE_STATUS / WAKE2_STATUS
+    pmc_regs[offset / 4] &= ~val;
+    return;
+  }
   if (offset < PMC_SIZE && offset != 0x1B4) // RST_STATUS is hardware-owned.
     pmc_regs[offset / 4] = val;
   switch (offset) {
@@ -3095,6 +3099,14 @@ void pmc_write(EmuState *state, uint64_t addr, uint32_t val) {
       fflush(stdout);
       pmc_regs[0x1B4 / 4] = 3; // PMC_RST_STATUS_SW_MAIN
       request_reboot(state, false);
+    }
+    break;
+  case 0x24: // DPD_ENABLE, enter deep power down
+    if (state->lp0.enter(val, state->btn_power.load())) {
+      printf("[lp0] enter @%llu us\n", (unsigned long long)state->emu_usec);
+      fflush(stdout);
+      if (g_bus_master == BUS_BPMP)
+        uc_emu_stop(state->uc);
     }
     break;
   case 0x30: {
@@ -3124,6 +3136,29 @@ void pmc_write(EmuState *state, uint64_t addr, uint32_t val) {
     break;
   }
   }
+}
+
+uint32_t pmc_lp0_poll(EmuState *state) {
+  uint32_t mask = pmc_regs[0x160 / 4];
+  bool pressed = state->btn_power.load();
+  if (!state->lp0.wake(pressed, mask)) {
+    if (state->lp0.masked_edge) {
+      printf("[lp0] POWER masked\n");
+      fflush(stdout);
+    }
+    return 0;
+  }
+  uint32_t entry = pmc_regs[0x54 / 4];
+  if (const char *why = Lp0State::resume_error(pmc_regs[0x50 / 4], entry)) {
+    fprintf(stderr, "[lp0] invalid warmboot at 0x%08X: %s\n", entry, why);
+    state->running = false;
+    return 0;
+  }
+  mmio_soft_reset(state, false, true);
+  printf("[lp0] resume at 0x%08X @%llu us\n", entry,
+         (unsigned long long)state->emu_usec);
+  fflush(stdout);
+  return entry;
 }
 
 // ==================== Flow Controller ====================
@@ -5058,9 +5093,11 @@ void mmio_cb_write(uc_engine *uc, uint64_t offset, unsigned size,
   if (size == 8) {
     mmio_bus_write(w->state, addr, 4, value & 0xFFFFFFFFu);
     mmio_bus_write(w->state, addr + 4, 4, value >> 32);
-    return;
+  } else {
+    mmio_bus_write(w->state, addr, size, value);
   }
-  mmio_bus_write(w->state, addr, size, value);
+  if (w->state->lp0.sleeping)
+    uc_emu_stop(uc);
 }
 
 uc_err map_window(uc_engine *uc, EmuState *state, uint64_t base,
@@ -5225,7 +5262,7 @@ void mmio_init(uc_engine *uc, EmuState *state) {
               (void *)hook_unmapped, state, 1, 0);
 }
 
-void mmio_soft_reset(EmuState *state, bool power_cycle) {
+void mmio_soft_reset(EmuState *state, bool power_cycle, bool lp0) {
   // A reboot is a SoC reset: every block on the SoC goes back to its power-
   // on state. Only the always-on side survives - PMC SCRATCH0 and the reset
   // status (TRM 12.x: "MAIN_RST resets everything but scratch 0 and reset
@@ -5238,6 +5275,8 @@ void mmio_soft_reset(EmuState *state, bool power_cycle) {
   // left them - and, after a PMIC reset, CPU rails still switched on.
   ccplex_reset(state);
   pcie_reset(state);
+  if (lp0)
+    gic_reset();
   se_engine_reset();
   i2c3_reset(state);
   usb_reset(state);
@@ -5268,18 +5307,29 @@ void mmio_soft_reset(EmuState *state, bool power_cycle) {
   }
 
   g_kfuse_keyaddr = 0;
-  pmc_pwrgate_status = 1u << 3;
+  pmc_pwrgate_status = lp0 ? Lp0State::retained_gates(pmc_pwrgate_status) : 1u << 3;
+  if (lp0)
+    pcie_set_powergate(pmc_partition_on(3));
   pmc_io_dpd_status[0] = pmc_io_dpd_status[1] = 0;
-  uint32_t scratch0 = pmc_regs[0x50 / 4], rst_status = pmc_regs[0x1B4 / 4];
-  memset(pmc_regs, 0, sizeof(pmc_regs));
-  if (!power_cycle) {
-    pmc_regs[0x50 / 4] = scratch0;
-    pmc_regs[0x1B4 / 4] = rst_status;
+  state->lp0 = {};
+  if (lp0) {
+    // The always-on PMC keeps scratch, pad settings and wake masks.
+    pmc_regs[0x00 / 4] = 0;
+    pmc_regs[0x24 / 4] = 0;
+    pmc_regs[0x168 / 4] |= Lp0State::PowerWake;
+    pmc_regs[0x1B4 / 4] = 4;
+  } else {
+    uint32_t scratch0 = pmc_regs[0x50 / 4], rst_status = pmc_regs[0x1B4 / 4];
+    memset(pmc_regs, 0, sizeof(pmc_regs));
+    if (!power_cycle) {
+      pmc_regs[0x50 / 4] = scratch0;
+      pmc_regs[0x1B4 / 4] = rst_status;
+    }
   }
   if (power_cycle) {
     rtc_base_us = 0;
     rtc_sec_adjust = 0;
-  } else {
+  } else if (!lp0) {
     rtc_base_us += state->emu_usec;   // the RTC keeps counting through it
   }
   rtc_shadow_seconds = 0;
@@ -5314,13 +5364,14 @@ void mmio_soft_reset(EmuState *state, bool power_cycle) {
   state->sdmmc4_hostctl = 0;
   state->sdmmc4_blksize = state->sdmmc4_blkcnt = state->sdmmc4_trnmod = 0;
   state->sdmmc4_adma_addr = 0;
-  state->emmc_partition = 0;
+  if (!lp0)
+    state->emmc_partition = 0;
   state->last_cmd_was_55 = state->last_cmd4_was_55 = false;
   sdhci_reset_regs(sdhci_regs[0]);
   sdhci_reset_regs(sdhci_regs[1]);
   if (power_cycle)
     g_ext_csd_ready = false;
-  else
+  else if (!lp0)
     emmc_ext_csd_card_reset();
   sd_card = SdCard(); // the reset drops PE4, and the card's VDD with it
 
