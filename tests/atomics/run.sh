@@ -17,5 +17,5 @@ for soc in erista mariko; do
         "$EMU" "$PAYLOAD" --oem "$soc" >"$log" 2>&1 || fail "exit $?"
     grep -Fxq '[uartB] atomics done' "$log" || fail "A57 result"
     grep -Fxq '[uartB] smp done' "$log" || fail "BPMP result"
-    echo "  ok    $soc ABA, three conflicting stores and four A57 increment loops"
+    echo "  ok    $soc shared counter, ABA, three conflicting stores and four A57 increment loops"
 done

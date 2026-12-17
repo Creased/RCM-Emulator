@@ -57,6 +57,13 @@ start:
          * reservation. Observe both values before attempting the store.
          * A comparison of the final value alone would wrongly succeed. */
         add     x23, x19, #8
+        /* Let CPU0 run ahead of CPU1's local slice clock. A timestamp
+         * published before the release must still be in CPU1's past. */
+        mov     w8, #400
+1:      subs    w8, w8, #1
+        b.ne    1b
+        mrs     x5, cntvct_el0
+        str     x5, [x19, #32]
         ldxr    w4, [x20]
         signal  x21, 1
         await   x23, 1
@@ -113,6 +120,10 @@ secondary:
         cmp     x0, #1
         b.ne    compete
         await   x21, 1
+        ldr     x4, [x19, #32]
+        mrs     x5, cntvct_el0
+        cmp     x5, x4
+        FAIL_IF(lo)
         mov     w4, #65
         str     w4, [x20]
         signal  x23, 1

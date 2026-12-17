@@ -136,6 +136,7 @@ struct Cluster {
   uint32_t sb_rst_hi = 0;
   const char *last_refusal = nullptr;
   unsigned last_cpu = 0;
+  uint64_t counter = 0;
 };
 
 struct CodePage {
@@ -197,7 +198,13 @@ bool held() { return (cluster.rst_cpug & (RST_CPU_MASK(0) | RST_SHARED)) != 0; }
 static constexpr uint64_t CNT_HZ = 19200000;
 
 uint64_t cnt_from_ns(uint64_t ns) { return ns * 12 / 625; }
-uint64_t cnt_now() { return cnt_from_ns(cores[current_cpu].ns); }
+uint64_t cnt_now() {
+  // CNT[P/V]CT sample one system counter. A sibling can begin its slice
+  // behind the previous core, but a timekeeper migrating to it must never
+  // interpret that skew as a wrap of the 56-bit architectural counter.
+  cluster.counter = std::max(cluster.counter, cnt_from_ns(cores[current_cpu].ns));
+  return cluster.counter;
+}
 
 uint64_t ns_of_cnt(uint64_t c) {
   return c > (UINT64_MAX - 11) / 625 ? UINT64_MAX : (c * 625 + 11) / 12;

@@ -968,6 +968,8 @@ mailbox while the stub trains the link and enumerates the CYW4356.
 **Secondary cores.** PSCI `CPU_ON` validates the target and entry address,
 starts a fresh engine at EL1h and passes the SMC32 or SMC64 context in x0.
 `MPIDR_EL1.Aff0` identifies each core. Slices run in ascending index order.
+The physical system counter is shared. A core whose local clock trails a
+sibling sees the most recent count until its own clock catches up.
 The scheduler keeps advancing time with CPU0 off if another A57 is online.
 The GIC distributor tracks the originating CPU of each software interrupt,
 routes shared IRQs by target mask and banks private interrupts by CPU.
