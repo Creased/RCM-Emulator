@@ -199,8 +199,8 @@ docker run --rm -v "$PWD:/work" rcm_emu_win     # produces rcm_emu.exe
 
 The result is statically linked - one `rcm_emu.exe` with no DLLs beside it.
 Audio goes to WASAPI on Windows and ALSA/PulseAudio on Linux; SDL picks the
-backend, so nothing in the emulator cares which. `RCM_EMU_NO_AUDIO=1` skips
-playback entirely, which is what CI uses since a runner has no sound device.
+backend. `RCM_EMU_NO_AUDIO=1` disables host audio and still writes each
+completed capture to `last_audio.wav`.
 
 ## Device DMA and the Tegra SMMU
 
@@ -330,8 +330,10 @@ The ADSP runs ARM code on a separate Unicorn Cortex-A9. The
 [ADSP test](tests/adsp/payload.c) programs the reset vector, exchanges
 messages with the BPMP and handles a mailbox interrupt. It also boots with
 the APE SMMU enabled and verifies that a denied write stops the ADSP.
-This covers small guest programs. Full audio firmware, the ADSP watchdog
-and audio effects are outside the model. SDL playback still uses I²S.
+The Tegra audio DMA controller delivers period interrupts through the same
+APE interrupt controller. It can play packed stereo S16_LE through an
+ADMAIF channel routed directly to I²S1. PCM input, other sample formats,
+audio effects and full ADSP firmware are outside this model.
 
 ### Booting Linux on CPU0
 
@@ -376,6 +378,7 @@ sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb 2g
 sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb 4g
 sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb smp
 sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb panel
+PCM=1 sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb 2g
 ```
 
 `2g` and `4g` use one A57. `smp` uses four A57s and 4 GiB. Each run checks
@@ -388,6 +391,12 @@ The `panel` profile adds a framebuffer test to the 2 GiB boot. PID 1
 maps `/dev/fb0`, paints four quadrants and presents the frame. The runner
 checks all 921,600 pixels in the emulator's panel capture. The same `fb`
 command is available from the live serial console.
+
+`PCM=1` adds a playback check to any profile. The `pcm` command configures the
+Odin speaker mixer, writes three periods of 48 kHz stereo samples to ALSA, and
+waits for the stream to drain. The runner compares each of the 3,072 frames
+with the samples in `last_audio.wav` and checks any trailing padding for
+silence. You can also run `pcm` from the live serial console.
 
 For a live console, build the same initramfs and open the UART window
 with `C`. Select UART-B and send `help` followed by a carriage return.
@@ -402,10 +411,8 @@ sh linux/mkdtb.sh tegra210-odin.dtb linux/odin-smp.dtb tests/linux/initramfs.cpi
 ```
 
 L4T 4.9.140 exposes the built-in panel through fbdev, reports touch input
-through the touchscreen driver, and registers the ALC5639 sound card.
-Coverage is limited to framebuffer scanout, serial shell commands, touch
-events and audio device registration. Desktop acceleration, distribution
-root filesystems and Linux PCM streaming remain unverified.
+through the touchscreen driver, and plays PCM through the ALC5639 sound card.
+Desktop acceleration and distribution root filesystems remain unverified.
 
 ### AArch64 exception delivery
 

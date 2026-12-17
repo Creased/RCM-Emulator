@@ -14,6 +14,6 @@ trap 'rm -rf "$work"' EXIT
 
 "${A64}gcc" -Os -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only \
     -fno-pie -no-pie -static -nostdlib -Wall -Wextra -Wl,-e,_start,-s,-z,max-page-size=4096 \
-    "$here/init.c" "$here/fb.c" -o "$work/init"
+    "$here/init.c" "$here/fb.c" "$here/pcm.c" -o "$work/init"
 python3 -B "$here/pack.py" "$work/init" "$out"
 echo "Built $out ($(wc -c <"$out") bytes)"

@@ -7,6 +7,7 @@ enum {
 };
 
 int fb_cmd(int out, int fd);
+int pcm_cmd(int out);
 
 long call6(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
@@ -110,11 +111,13 @@ static int command(int out, char *cmd) {
         if (fd >= 0) call(SYS_close, fd, 0, 0, 0);
         return result;
     }
+    if (equal(cmd, "pcm"))
+        return pcm_cmd(out);
     if (equal(cmd, "echo")) {
         put(out, arg);
         put(out, "\n");
     } else if (equal(cmd, "help")) {
-        put(out, "help | echo TEXT | uname | cat FILE | halt | exit | fb\n");
+        put(out, "help | echo TEXT | uname | cat FILE | halt | exit | fb | pcm\n");
     } else if (equal(cmd, "halt") || equal(cmd, "exit")) {
         /* Exiting PID 1 would panic Linux. Request POWER_OFF instead. */
         call(SYS_reboot, 0xFEE1DEAD, 0x28121969, 0x4321FEDC, 0);

@@ -2,18 +2,25 @@
 # Optional L4T smoke test. Needs an MMU-capable emulator, dtc and fdtput.
 set -eu
 usage() {
-    echo "usage: sh $0 ./rcm_emu IMAGE tegra210-odin.dtb [2g|4g|smp|panel]" >&2
+    echo "usage: [PCM=1] sh $0 ./rcm_emu IMAGE tegra210-odin.dtb [2g|4g|smp|panel]" >&2
     exit 2
 }
 [ "$#" -ge 3 ] && [ "$#" -le 4 ] || usage
 mode=${4:-2g}
 case $mode in 2g|4g|smp|panel) ;; *) usage ;; esac
+pcm=${PCM:-0}
+suffix=
+case $pcm in
+    0) ;;
+    1) suffix=_pcm ;;
+    *) usage ;;
+esac
 here=$(cd "$(dirname "$0")" && pwd)
 boot="$here/../../linux"
 EMU=$1
 PAYLOAD=$2
 dtb=$(realpath "$3")
-LOG=${LOG:-$here/out_$mode.log}
+LOG=${LOG:-$here/out_$mode$suffix.log}
 . "$here/../isolated.sh"
 
 # Build in the isolated directory so concurrent profiles cannot share a
@@ -32,13 +39,19 @@ fi
 # Send a command through the 8250 driver after the file-backed script.
 # The help text can only be produced by a command read from /dev/console.
 printf '%s\n' '0 WAIT_UART 65000 RCM_INIT rc complete' '+20 UART help\r' >input.txt
+if [ "$mode" = panel ] || [ "$pcm" = 1 ]; then
+    printf '%s\n' '+0 WAIT_UART 3000 help | echo TEXT' >>input.txt
+fi
 if [ "$mode" = panel ]; then
-    printf '%s\n' '+0 WAIT_UART 3000 help | echo TEXT' '+20 UART fb\r' \
+    printf '%s\n' '+20 UART fb\r' \
         '+0 WAIT_UART 10000 RCM_FB painted 720x1280' '+20 SNAP panel.rgba' >>input.txt
 fi
+if [ "$pcm" = 1 ]; then
+    printf '%s\n' '+20 UART pcm\r' >>input.txt
+fi
 ready() {
-    LC_ALL=C awk -v mode="$mode" -v profile="$profile" '
-        /Kernel panic|RCM_INIT rc FAILED|RCM_FB FAIL|exception entry is not modelled/ { failed = 1 }
+    LC_ALL=C awk -v mode="$mode" -v profile="$profile" -v pcm="$pcm" '
+        /Kernel panic|RCM_INIT rc FAILED|RCM_FB FAIL|RCM_PCM FAIL|exception entry is not modelled/ { failed = 1 }
         /^\[snap\] panel\.rgba/ && painted { captured = 1 }
         /^\[uartB\]/ {
             if (/Memory: [0-9]+K\/[0-9]+K available/) {
@@ -58,10 +71,11 @@ ready() {
             else if (step == 6 && /rcm#[[:space:]]*$/) step = 7
             else if (step == 7 && /help \| echo TEXT \| uname \| cat FILE \| halt \| exit/) step = 8
             else if (step == 8 && /RCM_FB painted 720x1280/) painted = 1
+            else if (step == 8 && /RCM_PCM complete/) played = 1
         }
         END {
             exit !(!failed && step == 8 && memory && (mode == "smp" ? quad : single) &&
-                   (mode != "panel" || captured))
+                   (mode != "panel" || captured) && (!pcm || played))
         }
     ' "$LOG"
 }
@@ -76,12 +90,15 @@ pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$test_work"' EXIT
 while ! ready; do
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
-    if grep -aqE 'RCM_INIT rc FAILED|RCM_FB FAIL|Kernel panic|exception entry is not modelled' "$LOG"; then break; fi
+    if grep -aqE 'RCM_INIT rc FAILED|RCM_FB FAIL|RCM_PCM FAIL|Kernel panic|exception entry is not modelled' "$LOG"; then break; fi
     sleep 1
 done
 if ready; then
     if [ "$mode" = panel ]; then
         python3 "$here/check_panel.py" panel.rgba
+    fi
+    if [ "$pcm" = 1 ]; then
+        python3 "$here/check_pcm.py" last_audio.wav
     fi
     echo "  ok    Linux $mode ran uname, cat and a command from UART-B"
     exit 0
