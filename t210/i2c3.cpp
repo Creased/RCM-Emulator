@@ -10,11 +10,12 @@
 #include <vector>
 
 // ============================================================================
-//  I²C3 + STMFTS (FTS4) touchscreen stub
+//  I²C3 + STMFTS (FTS4) touchscreen
 //
 //  Reference:
 //   - hekate/bdk/soc/i2c.c       — Tegra I²C controller register protocol
 //   - hekate/bdk/input/touch.{c,h} — STMFTS / FTS4 wire protocol on I²C3@0x49
+//   - switchroot L4T drivers/input/touchscreen/stm/ftm4_ts.c — tuning and event IRQ
 //
 //  Hekate uses two I²C transfer modes:
 //   * Normal mode: writes/reads ≤8 bytes via CMD_DATA1/CMD_DATA2 with a single
@@ -42,6 +43,9 @@ constexpr uint8_t  FTS4_CMD_MS_MT_SENSE_OFF      = 0x92;
 constexpr uint8_t  FTS4_CMD_MS_MT_SENSE_ON       = 0x93;
 constexpr uint8_t  FTS4_CMD_SYSTEM_RESET         = 0xA0;
 constexpr uint8_t  FTS4_CMD_CLEAR_EVENT_STACK    = 0xA1;
+constexpr uint8_t  FTS4_CMD_MS_CX_TUNING         = 0xA3;
+constexpr uint8_t  FTS4_CMD_SS_CX_TUNING         = 0xA4;
+constexpr uint8_t  FTS4_CMD_READ_REG_EVENT       = 0xB2;
 constexpr uint8_t  FTS4_CMD_HW_REG_READ          = 0xB6; // also HW_REG_WRITE
 constexpr uint8_t  FTS4_CMD_SWITCH_SENSE_MODE    = 0xC3;
 constexpr uint8_t  FTS4_CMD_VENDOR               = 0xCF;
@@ -54,6 +58,9 @@ constexpr uint16_t FTS4_HW_REG_CHIP_ID_INFO_ALT  = 0x0002; // returns chip_id at
 constexpr uint16_t FTS4_HW_REG_CHIP_ID_INFO      = 0x0004; // returns chip_id at bytes [1..2]
 constexpr uint16_t FTS4_HW_REG_EVENT_COUNT       = 0x0023;
 constexpr uint16_t FTS4_HW_REG_SYS_RESET         = 0x0028;
+constexpr uint16_t FTS4_HW_REG_INTERRUPT         = 0x002C;
+constexpr uint8_t FTS4_INTERRUPT_ENABLE         = 1u << 6;
+constexpr uint16_t FTS4_REG_CHANNEL_COUNTS       = 0x0014;
 
 // ---- FTS4 chip identity ----
 constexpr uint16_t FTS4_CHIP_ID                  = 0x3670;
@@ -64,6 +71,8 @@ constexpr uint8_t  FTS4_EV_MULTI_TOUCH_ENTER     = 0x03;
 constexpr uint8_t  FTS4_EV_MULTI_TOUCH_LEAVE     = 0x04;
 constexpr uint8_t  FTS4_EV_MULTI_TOUCH_MOTION    = 0x05;
 constexpr uint8_t  FTS4_EV_CONTROLLER_READY      = 0x10;
+constexpr uint8_t  FTS4_EV_READ_REG_DONE         = 0x12;
+constexpr uint8_t  FTS4_EV_STATUS                = 0x16;
 constexpr uint8_t  FTS4_EV_VENDOR                = 0x20;
 
 constexpr uint8_t FTS4_ADDR = 0x49;
@@ -82,18 +91,26 @@ uint8_t  slave_addr = 0;
 uint32_t cmd_data[2] = {};
 uint32_t last_cnfg = 0;
 I2cPacket packet(92); // Tegra210 I2C3, GIC SPI 92
+bool touch_irq_enabled = false;
 
 // FTS4 command/response buffers
 std::vector<uint8_t> tx_buf;     // accumulated TX bytes (cmd byte first)
 std::vector<uint8_t> rx_buf;     // staged RX bytes
 
 // FTS4 event stack (head = oldest event). Each entry is one 8-byte event.
-std::vector<std::array<uint8_t, 8>> ev_stack;
+using Event = std::array<uint8_t, 8>;
+constexpr unsigned FTS4_FIFO_EVENTS = 32;
+std::vector<Event> ev_stack;
 
 // ---- Helpers ----
 
+void enqueue_event(const Event &ev) {
+  if (ev_stack.size() < FTS4_FIFO_EVENTS)
+    ev_stack.push_back(ev);
+}
+
 void push_event(uint8_t op, uint8_t finger, uint16_t x, uint16_t y, uint16_t pressure) {
-  std::array<uint8_t, 8> ev = {0};
+  Event ev = {};
   ev[0] = (uint8_t)((finger << 4) | (op & 0x0F));
   ev[1] = (uint8_t)((x >> 4) & 0xFF);
   ev[2] = (uint8_t)((y >> 4) & 0xFF);
@@ -102,18 +119,23 @@ void push_event(uint8_t op, uint8_t finger, uint16_t x, uint16_t y, uint16_t pre
   ev[5] = (uint8_t)((pressure >> 8) & 0xFF);
   ev[6] = 0x40; // pressure modifier sentinel — touch.c uses 0x40 fallback
   ev[7] = 0x00;
-  if (ev_stack.size() < 32) ev_stack.push_back(ev);
+  enqueue_event(ev);
 }
 
 void push_controller_ready() {
-  std::array<uint8_t, 8> ev = {FTS4_EV_CONTROLLER_READY, 0, 0, 0, 0, 0, 0, 0};
-  if (ev_stack.size() < 32) ev_stack.push_back(ev);
+  enqueue_event({FTS4_EV_CONTROLLER_READY});
+}
+
+void reset_controller() {
+  touch_irq_enabled = false;
+  ev_stack.clear();
+  push_controller_ready();
 }
 
 // Move whatever SDL has queued into the FTS4 event stack, oldest first.
 void try_emit_pending_touch(EmuState *state) {
   EmuState::TouchEvent ev;
-  while (ev_stack.size() < 32 && state->touch_take(&ev)) {
+  while (ev_stack.size() < FTS4_FIFO_EVENTS && state->touch_take(&ev)) {
     // pressure: a small non-zero value keeps z below the 500-palm-reject
     // threshold in touch.c (z = (pressure_lo|pressure_hi<<8) << 6 / (mod+0x40)).
     uint16_t pressure = (ev.op == FTS4_EV_MULTI_TOUCH_LEAVE) ? 0 : 0x10;
@@ -153,7 +175,7 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
         rx_buf = {0x00,
                   (uint8_t)(FTS4_CHIP_ID >> 8), (uint8_t)(FTS4_CHIP_ID & 0xFF),
                   0x00, 0x01,    // fw_ver = 0x0001
-                  0x00, 0x00};   // config_id, config_ver
+                  0x00, 0x01};   // config ID and version indicate firmware is present
       } else if (reg == FTS4_HW_REG_CHIP_ID_INFO_ALT) {
         // Anti-clone check: chip_id at bytes [3..4]
         rx_buf = {0x00, 0x00, 0x00,
@@ -161,15 +183,17 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
                   0x00, 0x00};
       } else if (reg == FTS4_HW_REG_EVENT_COUNT) {
         try_emit_pending_touch(state);
-        // touch_get_event_count: returns buf[1] >> 1
+        // Hekate and L4T both read the count in bits 15:9.
         uint8_t cnt = (uint8_t)ev_stack.size();
         rx_buf = {0x00, (uint8_t)(cnt << 1)};
       }
     } else {
       // HW_REG_WRITE: tx_buf[1..2] = reg, tx_buf[3..] = value
-      if (reg == FTS4_HW_REG_SYS_RESET && tx_buf.size() >= 4 && tx_buf[3] == 0x80) {
-        ev_stack.clear();
-        push_controller_ready();
+      if (tx_buf.size() >= 4) {
+        if (reg == FTS4_HW_REG_SYS_RESET && tx_buf[3] == 0x80)
+          reset_controller();
+        else if (reg == FTS4_HW_REG_INTERRUPT)
+          touch_irq_enabled = (tx_buf[3] & FTS4_INTERRUPT_ENABLE) != 0;
       }
       // Other HW writes: ignored.
     }
@@ -225,12 +249,10 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
     if (tx_buf.size() >= 2 && tx_buf[1] == FTS4_VENDOR_GPIO_STATE) {
       uint8_t idx = state->touch_panel_idx.load();
       if (idx >= sizeof(kPanelGpios) / sizeof(kPanelGpios[0])) idx = 0;
-      std::array<uint8_t, 8> ev = {
+      enqueue_event({
         FTS4_EV_VENDOR, FTS4_VENDOR_GPIO_STATE,
         kPanelGpios[idx][0], kPanelGpios[idx][1], kPanelGpios[idx][2],
-        0, 0, 0,
-      };
-      if (ev_stack.size() < 32) ev_stack.push_back(ev);
+      });
     }
     break;
   }
@@ -250,12 +272,26 @@ void execute(EmuState *state, uint32_t expected_rx_size) {
   }
   case FTS4_CMD_SYSTEM_RESET:
     if (dir_read) break;
-    ev_stack.clear();
-    push_controller_ready();
+    reset_controller();
     break;
   case FTS4_CMD_CLEAR_EVENT_STACK:
     if (dir_read) break;
     ev_stack.clear();
+    break;
+  case FTS4_CMD_MS_CX_TUNING:
+  case FTS4_CMD_SS_CX_TUNING:
+    // There is no analog panel to tune. The completion carries status 0.
+    if (!dir_read && tx_buf.size() == 1) {
+      uint8_t kind = cmd == FTS4_CMD_MS_CX_TUNING ? 0x01 : 0x02;
+      enqueue_event({FTS4_EV_STATUS, kind});
+    }
+    break;
+  case FTS4_CMD_READ_REG_EVENT:
+    // The indirect read completes through the event FIFO. L4T requests
+    // the emulated panel's Sense/Force counts together and logs the result.
+    if (!dir_read && tx_buf.size() == 4 && tx_buf[1] == (FTS4_REG_CHANNEL_COUNTS >> 8) &&
+        tx_buf[2] == (FTS4_REG_CHANNEL_COUNTS & 0xFF) && tx_buf[3] == 2)
+      enqueue_event({FTS4_EV_READ_REG_DONE, tx_buf[1], tx_buf[2], 16, 28});
     break;
   case FTS4_CMD_MS_MT_SENSE_ON:
   case FTS4_CMD_MS_MT_SENSE_OFF:
@@ -293,11 +329,19 @@ void normal_transfer(EmuState *state, uint32_t config) {
 
 } // namespace
 
+bool i2c3_touch_irq(const EmuState *state) {
+  // Host events stay in the producer queue until a device read moves them
+  // into the FIFO. Either queue can hold the controller's IRQ pin low.
+  return touch_irq_enabled &&
+         (!ev_stack.empty() || state->tc_q_head.load() != state->tc_q_tail.load());
+}
+
 void i2c3_reset(EmuState *state) {
   slave_addr = 0;
   cmd_data[0] = cmd_data[1] = 0;
   last_cnfg = 0;
   packet.reset();
+  touch_irq_enabled = false;
   tx_buf.clear();
   rx_buf.clear();
   ev_stack.clear();

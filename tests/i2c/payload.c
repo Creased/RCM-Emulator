@@ -7,9 +7,19 @@ typedef unsigned int u32;
 #define I2C5 0x7000D000u
 #define I2C6 0x7000D100u
 #define UART W(0x70006040u)
+#define NOW W(0x60005010u)
+#define PENDING_TOUCH (W(0x5004120Cu) & (1u << 23)) /* GPIO bank 5 SPI 87, ID 119 */
 #define PENDING3 (W(0x5004120Cu) & (1u << 28)) /* GIC SPI 92, ID 124 */
 #define PENDING4 (W(0x50041210u) & (1u << 24)) /* GIC SPI 120, ID 152 */
 #define PENDING6 (W(0x50041208u) & (1u << 31)) /* GIC SPI 63, ID 95 */
+#define GPIO_X_CNFG W(0x6000D50Cu)
+#define GPIO_X_OE W(0x6000D51Cu)
+#define GPIO_X_IN W(0x6000D53Cu)
+#define GPIO_X_STA W(0x6000D54Cu)
+#define GPIO_X_LVL W(0x6000D56Cu)
+#define GPIO_X_CLR W(0x6000D57Cu)
+#define GPIO_X_MSK_ENB W(0x6000D5DCu)
+#define PX1 (1u << 1)
 
 enum {
     CNFG = 0, ADDR = 4, DATA = 0x0C, STATUS = 0x1C, TX = 0x50, RX = 0x54,
@@ -127,7 +137,7 @@ static void touchscreen(void) {
     W(I2C3 + INT) = ~0u;
     CHECK(PENDING3 && !PENDING4 && W(I2C3 + FIFO_STS) == 0x82);
     CHECK(W(I2C3 + RX) == 0x00703600 && PENDING3); /* chip ID 0x3670 */
-    CHECK(W(I2C3 + RX) == 1 && !PENDING3);          /* firmware 0x0001 */
+    CHECK(W(I2C3 + RX) == 0x10001 && !PENDING3);    /* firmware 0x0001, config 0x01 */
 
     /* A packet write queues exactly one READY event. A long read refills
      * the eight-word FIFO and completes when the last bytes fit in it. */
@@ -149,6 +159,152 @@ static void touchscreen(void) {
     CHECK(!W(I2C3 + INT) && !PENDING3);
     W(I2C3 + MASK) = 0;
     line("i2c STMFTS normal and packet OK");
+
+    /* L4T polls a one-event read after each calibration command and uses
+     * a register result event for the two channel counts. Repeated count
+     * reads must not consume the oldest event. */
+    const u32 cmd[] = { 0xA3, 0xA4, 0x021400B2 };
+    const u32 ev[] = { 0x00000116, 0x00000216, 0x10140012 };
+    const u32 extra[] = { 0, 0, 28 };
+    for (u32 i = 0; i < 3; ++i) {
+        touch_header(1, i == 2 ? 4 : 1, IE);
+        W(I2C3 + TX) = cmd[i];
+        for (u32 j = 0; j < 2; ++j) {
+            touch_header(2, 3, RESTART);
+            W(I2C3 + TX) = 0x2300B6;
+            touch_header(3, 2, READ | IE);
+            CHECK(W(I2C3 + RX) == 0x0200 && !PENDING3);
+        }
+        touch_header(4, 1, RESTART);
+        W(I2C3 + TX) = 0x85;
+        touch_header(5, 8, READ | IE);
+        CHECK(W(I2C3 + RX) == ev[i]);
+        CHECK(W(I2C3 + RX) == extra[i]);
+    }
+    touch_header(6, 1, RESTART);
+    W(I2C3 + TX) = 0x85;
+    touch_header(7, 8, READ | IE);
+    CHECK(!W(I2C3 + RX) && !W(I2C3 + RX));
+    line("i2c STMFTS tuning and channels OK");
+}
+
+static u32 touch_read_event(u32 cmd) {
+    touch_header(1, 1, RESTART);
+    W(I2C3 + TX) = cmd;
+    touch_header(2, 8, READ | IE);
+    u32 event_id = W(I2C3 + RX) & 0xFF;
+    (void)W(I2C3 + RX);
+    return event_id;
+}
+
+static void await_touch_irq(void) {
+    u32 start = NOW;
+    while (!PENDING_TOUCH)
+        CHECK(NOW - start < 250000);
+}
+
+static void touchscreen_irq(void) {
+    GPIO_X_CNFG = PX1;
+    GPIO_X_OE = 0;
+    GPIO_X_LVL = 0; /* Level low. */
+    GPIO_X_MSK_ENB = PX1 << 8;
+
+    touch_header(1, 1, IE);
+    W(I2C3 + TX) = 0xA3; /* A device event cannot assert while its IRQ is disabled. */
+    CHECK((GPIO_X_IN & PX1) && !(GPIO_X_STA & PX1) && !PENDING_TOUCH);
+    touch_header(2, 4, IE);
+    W(I2C3 + TX) = 0x482C00B6; /* Enable the touchscreen's IRQ output. */
+    CHECK(!(GPIO_X_IN & PX1) && (GPIO_X_STA & PX1) && !PENDING_TOUCH);
+
+    GPIO_X_MSK_ENB = (PX1 << 8) | PX1;
+    CHECK(PENDING_TOUCH);
+    touch_header(3, 4, IE);
+    W(I2C3 + TX) = 0x082C00B6;
+    CHECK((GPIO_X_IN & PX1) && !(GPIO_X_STA & PX1) && !PENDING_TOUCH);
+    touch_header(4, 4, IE);
+    W(I2C3 + TX) = 0x482C00B6;
+    CHECK(PENDING_TOUCH);
+    GPIO_X_CLR = PX1;
+    CHECK((GPIO_X_STA & PX1) && PENDING_TOUCH);
+    GPIO_X_MSK_ENB = PX1 << 8;
+    CHECK((GPIO_X_STA & PX1) && !PENDING_TOUCH);
+    GPIO_X_MSK_ENB = (PX1 << 8) | PX1;
+    CHECK(PENDING_TOUCH && touch_read_event(0x85) == 0x16);
+    CHECK((GPIO_X_IN & PX1) && !(GPIO_X_STA & PX1) && !PENDING_TOUCH);
+
+    /* Poll only the GIC so input must reach the GPIO without an I2C read. */
+    line("i2c STMFTS awaiting TAP");
+    await_touch_irq();
+    CHECK(touch_read_event(0x86) == 0x03);
+    CHECK(!(GPIO_X_STA & PX1) && !PENDING_TOUCH);
+    await_touch_irq();
+    CHECK(touch_read_event(0x86) == 0x04);
+    CHECK((GPIO_X_IN & PX1) && !(GPIO_X_STA & PX1) && !PENDING_TOUCH);
+    line("i2c STMFTS level IRQ OK");
+}
+
+static void codec_header(u32 count, u32 flags) {
+    W(I2C1 + TX) = 0x10010;
+    W(I2C1 + TX) = count - 1;
+    W(I2C1 + TX) = flags | (0x1C << 1);
+}
+
+static u32 codec_read(u32 reg) {
+    W(I2C1 + INT) = ~0u;
+    codec_header(1, RESTART);
+    W(I2C1 + TX) = reg;
+    CHECK(!(W(I2C1 + INT) & NACK));
+    codec_header(2, IE | READ);
+    CHECK((W(I2C1 + INT) & (DONE | ALL_DONE | RX_REQ | NACK)) ==
+          (DONE | ALL_DONE | RX_REQ));
+    u32 value = W(I2C1 + RX);
+    CHECK(!(W(I2C1 + INT) & RX_REQ));
+    return value;
+}
+
+static void codec_write(u32 reg, u32 word) {
+    W(I2C1 + INT) = ~0u;
+    codec_header(3, IE);
+    W(I2C1 + TX) = reg | (word & 0xFF00) | ((word & 0xFF) << 16);
+    CHECK((W(I2C1 + INT) & (DONE | NACK)) == DONE);
+}
+
+static void codec(void) {
+    /* With LDO1 disabled the I2C address NACKs even an ID read. */
+    W(I2C1 + CNFG) = 0x2800 | PACKET;
+    W(I2C1 + INT) = ~0u;
+    codec_header(2, IE | READ);
+    CHECK((W(I2C1 + INT) & NACK) && !(W(I2C1 + FIFO_STS) & 15));
+
+    /* Linux's GPIO masked writes drive PZ4 high. */
+    W(0x6000D684u) = 0x1010;
+    W(0x6000D6A4u) = 0x1010;
+    W(0x6000D694u) = 0x1010;
+    CHECK(codec_read(0xFE) == 0xEC10);
+    CHECK(codec_read(0xFF) == 0x3162);
+    CHECK(codec_read(0x00) == 0x0800);
+    CHECK(!codec_read(0xBF)); /* jack detection disabled at reset */
+    codec_write(0xBB, 0x8000); /* select GPIO2 */
+    CHECK(codec_read(0xBF) == 0x1000);
+    codec_write(0xBF, 0);
+    CHECK(codec_read(0xBF) == 0x1000); /* jack detection is a pin level */
+
+    /* A packet write and a normal read use the same register file. */
+    codec_write(0x73, 0x1234);
+    W(I2C1 + ADDR) = 0x1C << 1;
+    W(I2C1 + DATA) = 0x73;
+    W(I2C1 + CNFG) = 0x2800 | SEND;
+    W(I2C1 + ADDR) = (0x1C << 1) | 1;
+    W(I2C1 + CNFG) = 0x2842 | SEND;
+    CHECK(!W(I2C1 + STATUS) && W(I2C1 + DATA) == 0x3412);
+
+    /* Linux issues a software reset through a word write to register 0. */
+    W(I2C1 + CNFG) = 0x2800 | PACKET;
+    codec_write(0, 0);
+    CHECK(!codec_read(0x73) && !codec_read(0xBF) && codec_read(0x00) == 0x0800);
+    W(I2C1 + INT) = ~0u;
+    W(I2C1 + CNFG) = 0;
+    line("i2c ALC5639 word access OK");
 }
 
 __attribute__((section(".text.start"), noreturn))
@@ -196,7 +352,9 @@ void _start(void) {
     line("i2c masking and W1C OK");
 
     touchscreen();
+    touchscreen_irq();
     read_reg(I2C1, 0, 38, 0x4C, 0, 35);     /* TMP451 PCB temperature */
     read_reg(I2C5, 4, 53, 0x3C, 0x5B, 0x5B); /* MAX77620 CID3 */
+    codec();
     finish("i2c TMP451 and MAX77620 OK");
 }

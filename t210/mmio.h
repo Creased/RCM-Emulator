@@ -43,6 +43,8 @@ bool mmio_map_page(uc_engine *uc, EmuState *state, uint64_t page);
 void display_tick(EmuState *state);
 // Refresh UART-B interrupt state for bytes supplied between guest slices.
 void uart_tick(EmuState *state);
+// Sample the FTS4 interrupt pin after host input and at GPIO/I2C updates.
+void gpio_touch_tick(const EmuState *state);
 
 // Sample VOL+ after an input change and service BPMP deadlines in guest time.
 void bpmp_sample_gpio(EmuState *state, bool clear = false);

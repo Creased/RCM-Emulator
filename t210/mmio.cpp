@@ -454,6 +454,22 @@ static void gpio_h_update(EmuState *state) {
 }
 
 static constexpr uint32_t PX6 = 1u << 6;
+static constexpr uint32_t PX1 = 1u << 1;
+static constexpr uint32_t PX1_INT_LVL_MASK = 0x010101u << 1;
+static constexpr int GPIO_BANK5_SPI = 87;
+
+static uint32_t gpio_touch_status(const EmuState *state) {
+  // The FTS4 interrupt pin is active low. Port X's GPIO controller uses
+  // level-low mode when all three INT_LVL bits for this pin are zero.
+  return i2c3_touch_irq(state) && (gpio_reg(GPIO_BASE + 0x50C) & PX1) &&
+         !(gpio_reg(GPIO_BASE + 0x51C) & PX1) &&
+         !(gpio_reg(GPIO_BASE + 0x56C) & PX1_INT_LVL_MASK) ? PX1 : 0;
+}
+
+void gpio_touch_tick(const EmuState *state) {
+  uint32_t pending = gpio_touch_status(state);
+  gic_set_spi(GPIO_BANK5_SPI, pending && (gpio_reg(GPIO_BASE + 0x55C) & PX1));
+}
 
 void bpmp_sample_gpio(EmuState *state, bool clear) {
   // Port X in bank 6, PX6 configured for GPIO input with INT_ENB set.
@@ -466,9 +482,9 @@ void bpmp_sample_gpio(EmuState *state, bool clear) {
 uint32_t gpio_read(EmuState *state, uint64_t addr) {
   uint32_t offset = (uint32_t)(addr - GPIO_BASE);
 
-  // hekate reads buttons via btn_read() which accesses GPIO port X
+  // Hekate's buttons and the FTS4 interrupt pin share port X.
   if (offset == 0x54C || offset == 0x5CC) // INT_STA
-    return state->bpmp_events.gpio_pending() ? PX6 : 0;
+    return gpio_touch_status(state) | (state->bpmp_events.gpio_pending() ? PX6 : 0);
   if (offset == 0x55C || offset == 0x56C || offset == 0x5DC || offset == 0x5EC)
     return gpio_reg(addr & ~uint64_t(0x80)); // INT_ENB, INT_LVL and aliases
   if (offset == 0x53C) {
@@ -477,6 +493,11 @@ uint32_t gpio_read(EmuState *state, uint64_t addr) {
       val &= ~(1 << 6); // VOL_UP  = PX6
     if (state->btn_vol_down)
       val &= ~(1 << 7); // VOL_DOWN = PX7
+    uint32_t driven = gpio_reg(GPIO_BASE + 0x50C) & gpio_reg(GPIO_BASE + 0x51C);
+    bool touch_pin_high = (driven & PX1) ? (gpio_reg(GPIO_BASE + 0x52C) & PX1) != 0
+                                         : !i2c3_touch_irq(state);
+    if (!touch_pin_high)
+      val &= ~PX1;
     TRACE("[gpio] R: Port X IN = 0x%02X\n", val);
     return val;
   }
@@ -649,6 +670,9 @@ void gpio_write(EmuState *state, uint64_t addr, uint32_t val) {
       bool clear = (offset == 0x57C && (val & PX6)) ||
                    (offset == 0x5CC && (val & (val >> 8) & PX6));
       bpmp_sample_gpio(state, clear);
+      // W1C acknowledges the controller, but the pin can immediately
+      // reassert a level interrupt until the FTS4 event FIFO is emptied.
+      gpio_touch_tick(state);
     }
     uint32_t cnf = mmio_regs.get(GPIO_BASE + 0x504), oe = mmio_regs.get(GPIO_BASE + 0x514);
     uint32_t out = mmio_regs.get(GPIO_BASE + 0x524);
@@ -682,15 +706,34 @@ static uint8_t bm92_normal_rx[8];
 // Last full CMD_DATA1 word, committed when I2C_CNFG starts the transfer.
 static uint32_t i2c_cmd_data1 = 0;
 
-// ALC5639 codec register file (slave 0x1C on I2C_1). Sparse, because the
-// payload's init table touches only a few dozen of the 256 registers and
-// every one it reads back is one it wrote. Values are stored the natural way
-// round; the byte swap onto the wire happens at the read site.
+// The ALC5639 on I2C1 uses an 8-bit register index and 16-bit big-endian
+// values. Keep the register file in host byte order for both I2C modes.
+constexpr uint8_t CODEC_I2C_ADDR = 0x1C;
 static std::map<uint8_t, uint16_t> codec_regs;
 
-static uint16_t codec_reg_get(uint8_t reg) {
+static uint16_t codec_reg_read(uint8_t reg) {
+  switch (reg) {
+  case 0x00: return 0x0008; // RT5639 ID from a real Odin. A write resets the chip.
+  case 0xBF: {            // GPIO and internal status
+    // Odin selects GPIO2 in MX-BB[15:13] for jack detection. The
+    // active-low level is high while no headset is attached.
+    auto source = codec_regs.find(0xBB);
+    bool gpio2 = source != codec_regs.end() && (source->second & 0xE000) == 0x8000;
+    return gpio2 ? (1u << 4) : 0;
+  }
+  case 0xFE: return 0x10EC; // Realtek vendor ID
+  case 0xFF: return 0x6231; // Device ID used by Linux's rt5640 probe
+  default: break;
+  }
   auto it = codec_regs.find(reg);
   return it == codec_regs.end() ? 0 : it->second;
+}
+
+static void codec_reg_write(uint8_t reg, uint8_t high, uint8_t low) {
+  if (reg == 0x00)
+    codec_regs.clear();
+  else if (reg != 0xBF && reg != 0xFE && reg != 0xFF)
+    codec_regs[reg] = (uint16_t(high) << 8) | low;
 }
 
 // ---- CCPLEX CPU rail regulators on I2C_5 ----
@@ -837,7 +880,7 @@ static bool i2c_slave_fitted(EmuState *state, bool on_i2c5, uint8_t addr) {
   case 0x4C:                      // TMP451 thermal
   case 0x6B:                      // BQ24193 charger
     return true;
-  case 0x1C:                      // ALC5639 codec - only once LDO1_EN is up
+  case CODEC_I2C_ADDR:            // ALC5639 codec - only once LDO1_EN is up
     return (mmio_regs.get(GPIO_BASE + 0x624)) & (1u << 4);
   default:
     (void)state;
@@ -1123,40 +1166,12 @@ uint32_t i2c_read(EmuState *state, uint64_t addr) {
       default:   return 0;
       }
     }
-    // ALC5639 / RT5639 audio codec (slave 0x1C on I2C_1).
-    //
-    // Two things make this different from every other chip on this bus.
-    //
-    // BYTE ORDER. The codec's registers are 16 bit, MSB first on the wire
-    // ("Read WORD Protocol"), and a payload reassembles them as
-    // (buf[0] << 8) | buf[1]. bdk's _i2c_recv_normal fills buf with a plain
-    // memcpy from CMD_DATA1, i.e. little-endian, so the value returned here
-    // reaches the payload byte-swapped. Everything below is therefore stored
-    // the natural way round and swapped once on the way out - getting this
-    // backwards makes the vendor ID read 0xEC10 and the part look absent.
-    //
-    // POWER GATING. The codec's own LDO1 is off until PZ4 is driven high, and
-    // nothing in RCM does that, so a real console answers here only after the
-    // payload enables it. Gating on PZ4 keeps that behaviour observable
-    // instead of handing out an identity the hardware would not have given.
-    if (!on_i2c5 && i2c_slave_addr == 0x1C) {
-      uint32_t pz4_out = mmio_regs.get(GPIO_BASE + 0x624);
-      if (!(pz4_out & (1u << 4)))
-        return 0;              // LDO1 still off: the part is silent
-      auto be16 = [](uint16_t v) -> uint16_t {
-        return (uint16_t)((v << 8) | (v >> 8));
-      };
-      switch (i2c_reg_addr) {
-      case 0xFE: return be16(0x10EC);  // vendor ID, Realtek
-      case 0xFF: return be16(0x6231);  // device ID, the rt5640 driver's probe
-      case 0x00: return be16(0x0002);  // device id field, read-only here
-      default:
-        // Everything else reads back what the init table wrote. The payload
-        // verifies several of its own writes (0xFA MCLK_DET, 0x73 ADDA_CLK,
-        // the power and mixer registers), and a codec that always read 0
-        // would report every one of them as not having stuck.
-        return be16((uint16_t)codec_reg_get(i2c_reg_addr));
-      }
+    if (!on_i2c5 && i2c_slave_addr == CODEC_I2C_ADDR) {
+      if (!i2c_slave_present(state, false, CODEC_I2C_ADDR))
+        return 0;
+      // The first wire byte occupies the low byte of CMD_DATA1.
+      uint16_t word = codec_reg_read(i2c_reg_addr);
+      return uint16_t((word << 8) | (word >> 8));
     }
     // MAX17050 fuel gauge (slave 0x36 on I2C_1).
     // All raw encodings here are the inverse of Hekate's max17050_get_property
@@ -1487,20 +1502,10 @@ void i2c_write(EmuState *state, uint64_t addr, uint32_t val) {
     // into CMD_DATA1 - [reg, value MSB, value LSB] - because the part is
     // big-endian on the wire while bdk packs the buffer little-endian.
     if ((val & (1u << 9)) && is_write && size >= 3 && !on_i2c5 &&
-        i2c_slave_addr == 0x1C) {
-      uint8_t  reg = (uint8_t)(i2c_cmd_data1 & 0xFF);
-      uint16_t v   = (uint16_t)((((i2c_cmd_data1 >> 8) & 0xFF) << 8) |
-                                ((i2c_cmd_data1 >> 16) & 0xFF));
-      if (reg == 0x00) {
-        // MX-00h is the software reset: a WRITE clears the whole register
-        // file (a READ just returns the device id). The payload opens its
-        // init sequence with it, so honouring it keeps the model's state
-        // machine in step with the part's.
-        codec_regs.clear();
-      } else {
-        codec_regs[reg] = v;
-      }
-    }
+        i2c_slave_addr == CODEC_I2C_ADDR &&
+        i2c_slave_present(state, false, CODEC_I2C_ADDR))
+      codec_reg_write(uint8_t(i2c_cmd_data1), uint8_t(i2c_cmd_data1 >> 8),
+                      uint8_t(i2c_cmd_data1 >> 16));
     break;
   }
   case I2C_CMD_ADDR0:
@@ -1534,14 +1539,25 @@ void i2c_write(EmuState *state, uint64_t addr, uint32_t val) {
     if (ack && pkt.reading) {
       if (!on_i2c5 && pkt.slave == 0x18)
         bm92_read(state, pkt.reg, pkt.rx, pkt.size);
-      else
+      else if (!on_i2c5 && pkt.slave == CODEC_I2C_ADDR) {
+        // A combined transfer reads one register as a big-endian word.
+        // The generic path reads one byte from each successive register.
+        uint16_t word = codec_reg_read(pkt.reg);
+        std::fill_n(pkt.rx, pkt.size, 0);
+        pkt.rx[0] = uint8_t(word >> 8);
+        if (pkt.size >= 2)
+          pkt.rx[1] = uint8_t(word);
+      } else
         for (uint32_t i = 0; i < pkt.size; ++i)
           pkt.rx[i] = i2c_device_reg_read(state, on_i2c5, pkt.slave, uint8_t(pkt.reg + i));
     } else if (ack) {
       pkt.reg = pkt.tx[0];
       if (!on_i2c5 && pkt.slave == 0x18)
         bm92_write(state, pkt.tx, pkt.size);
-      else
+      else if (!on_i2c5 && pkt.slave == CODEC_I2C_ADDR) {
+        if (pkt.size >= 3)
+          codec_reg_write(pkt.reg, pkt.tx[1], pkt.tx[2]);
+      } else
         for (uint32_t i = 1; i < pkt.size; ++i)
           i2c_packet_reg_write(state, on_i2c5, pkt.slave, uint8_t(pkt.reg + i - 1), pkt.tx[i]);
     }
@@ -4953,6 +4969,7 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
     i2c2_write(state, address, val);
   } else if (address >= I2C3_BASE && address < I2C3_BASE + I2C3_SIZE) {
     i2c3_write(state, address, val);
+    gpio_touch_tick(state);
   } else if (address >= I2C1_BASE && address < I2C1_BASE + 0x100) {
     i2c_write(state, address, val);
   } else if (address >= I2C5_BASE && address < I2C5_BASE + I2C_CTRL_SIZE) {

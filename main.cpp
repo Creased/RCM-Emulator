@@ -290,6 +290,7 @@ static bool other_cores_running() {
 
 static void run_other_cores(EmuState *state) {
     uart_tick(state);
+    gpio_touch_tick(state);
     ccplex_run(state, state->emu_usec);
     adsp_run(state, state->emu_usec);
 }
