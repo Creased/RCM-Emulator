@@ -9,10 +9,10 @@ struct EmuState;
  * Tegra X1 PCIe root complex + the Broadcom CYW4356 WLAN endpoint that hangs
  * off root port 1 on a Nintendo Switch.
  *
- * Everything a BPMP payload can reach is here: the AFI and PADS register
+ * A payload hands PCIe work to CPU0. The model covers AFI and PADS register
  * banks (0x01003800 / 0x01003000), both root ports' 4 KiB config windows
  * (0x01000000 / 0x01001000), the type-1 extended config aperture
- * (0x02000000), the endpoint's BAR0 backplane window, and the UPHY PLL P0
+ * (0x02000000), BAR0 backplane and BAR2 chip memory, and the UPHY PLL P0
  * calibration/lock state machine in the XUSB pad controller.
  *
  * The link only trains once the payload has satisfied the preconditions
@@ -29,8 +29,8 @@ void     pcie_reset(EmuState *state);
 
 // 0x01000000..0x01003FFF (root ports, PADS, AFI), the 0x02000000 config
 // aperture and the 0x13000000 non-prefetchable memory window.
-uint32_t pcie_read(EmuState *state, uint64_t addr);
-void     pcie_write(EmuState *state, uint64_t addr, uint32_t val);
+uint32_t pcie_read(EmuState *state, uint64_t addr, unsigned size = 4);
+void     pcie_write(EmuState *state, uint64_t addr, uint32_t val, unsigned size = 4);
 
 // MSELECT, 0x50060000.
 uint32_t mselect_read(EmuState *state, uint64_t addr);

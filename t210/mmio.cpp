@@ -4672,7 +4672,7 @@ uint32_t mmio_bus_read(EmuState *state, uint64_t address, unsigned size) {
        address < PCIE_BLOCK_BASE + PCIE_BLOCK_SIZE) ||
       (address >= PCIE_CS_BASE && address < PCIE_CS_BASE + PCIE_CS_MODEL_SIZE) ||
       (address >= PCIE_MEM_BASE && address < PCIE_MEM_BASE + PCIE_MEM_MODEL_SIZE))
-    return pcie_read(state, address);
+    return pcie_read(state, address, size);
   if (address >= XUSB_PADCTL_BASE &&
       address < XUSB_PADCTL_BASE + XUSB_PADCTL_SIZE)
     return padctl_read(state, address);
@@ -4842,6 +4842,12 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
 void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
                     uint64_t value) {
   uint32_t val = (uint32_t)value;
+  // BAR writes can cover the entire 4 MiB chip. The endpoint owns its
+  // storage and enforces PCIe access checks, so skip the fallback cache.
+  if (address >= PCIE_MEM_BASE && address < PCIE_MEM_BASE + PCIE_MEM_MODEL_SIZE) {
+    pcie_write(state, address, val, size);
+    return;
+  }
   mmio_regs[address] = val; // read-back cache for the simple registers
 
   if (address >= ICTLR_BASE && address < ICTLR_BASE + ICTLR_SIZE) {
@@ -4854,11 +4860,9 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
     gpio_write(state, address, val);
   } else if ((address >= PCIE_BLOCK_BASE &&
               address < PCIE_BLOCK_BASE + PCIE_BLOCK_SIZE) ||
-             (address >= PCIE_CS_BASE &&
-              address < PCIE_CS_BASE + PCIE_CS_MODEL_SIZE) ||
-             (address >= PCIE_MEM_BASE &&
-              address < PCIE_MEM_BASE + PCIE_MEM_MODEL_SIZE)) {
-    pcie_write(state, address, val);
+              (address >= PCIE_CS_BASE &&
+               address < PCIE_CS_BASE + PCIE_CS_MODEL_SIZE)) {
+    pcie_write(state, address, val, size);
   } else if (address >= XUSB_PADCTL_BASE &&
              address < XUSB_PADCTL_BASE + XUSB_PADCTL_SIZE) {
     padctl_write(state, address, val);

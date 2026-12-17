@@ -26,6 +26,8 @@ slow or destructive.
   Wi-Fi probe, which boots **CPU0** (Cortex-A57, AArch64) to bring up PCIe and
   enumerate the CYW4356 - PCIe answers a CPU-complex master only. See
   [CCPLEX CPU0](#ccplex-cpu0).
+- Exercise an [offline BCM4356](#offline-bcm4356-wi-fi) through a guest PCIe
+  driver, including scan, association, frame loopback and disconnect.
 - Replay deterministic button sequences via `--auto-pin-recovery` or
   `--auto-te-script`, so a payload flow can be exercised from a CI run or a
   one-shot script. `--input-script` scripts buttons and touchscreen taps for
@@ -202,7 +204,7 @@ playback entirely, which is what CI uses since a runner has no sound device.
 
 ## Device DMA and the Tegra SMMU
 
-XUSB, SD and eMMC use physical addresses after reset. A guest can enable
+XUSB, SD, eMMC and PCIe use physical addresses after reset. A guest can enable
 the Tegra system MMU through the [memory controller](DESIGN.md#device-dma-and-the-tegra-smmu)
 to give each device its own address space. Unicorn continues to run the BPMP
 and CPU0 with their existing memory maps. USB2 uses checked physical DMA.
@@ -210,7 +212,23 @@ and CPU0 with their existing memory maps. USB2 uses checked physical DMA.
 On a rejected request, look for `[dma]` in the log. The guest can read the
 client, direction and fault address from `MC_ERR_STATUS` and `MC_ERR_ADR`.
 XUSB leaves the transfer pending. SDMMC reports a data or descriptor error.
-Neither reports transfer success after a failed DMA operation.
+The Wi-Fi driver can repair the mapping and ring the doorbell again.
+
+## Offline BCM4356 Wi-Fi
+
+With `--wifi-radio healthy` (the default), a CPU0 driver can discover one
+synthetic open access point named **RCM-Offline** on channel 6. After joining,
+the guest can post an Ethernet frame and receive the same bytes back through
+its RX ring. This stays inside the emulator. No firmware image, host Wi-Fi
+adapter or network connection is needed.
+
+Use `make test-wifi` to run the [example driver](tests/wifi/cpu0.c) on Erista
+and Mariko. The driver discovers the BARs, boots the simulated controller
+and checks both legacy PCI interrupts and MSI. `--wifi-radio faulty` keeps
+PCI configuration available while the radio returns all ones. With
+`--wifi-radio absent` the link stays down. The
+[device model](DESIGN.md#bcm4356-wi-fi) implements a subset of Broadcom's
+host protocol. It does not execute vendor firmware or connect to a real AP.
 
 ## BPMP interrupts and watchdogs
 
@@ -288,6 +306,7 @@ initialisation.
 ```bash
 make test                                   # All suites below (arm-none-eabi-gcc, AArch64 GCC, Python 3)
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
+make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
 make test-storage                           # Host block image tests and SDMMC guest on disposable media
 make test-display                           # Just the display guests and host timing/color tests
@@ -317,6 +336,10 @@ additional input files. Logs stay under `tests/`.
 - **[Storage](tests/storage/)** checks image selection, partition bounds,
   large offsets, split transfers, partial DMA writes and guest resets.
   SHA-256 checks cover both disposable and direct writes to generated images.
+- **[Wi-Fi](tests/wifi/)** checks radio modes, PCIe layout, ring wrap,
+  interrupt acknowledgement, resets, AFI translation and recovery from a
+  denied response page. The host tests also cover delayed replies, malformed
+  descriptors, flow flush and delete, event filtering and scan data.
 - **Display** compares all pixels of six stock frames, six with explicit
   display startup and VIC configuration, and two with CPU-written tiled
   input. Portable cases 3–5 also check raw VIC output before scanout.
@@ -570,12 +593,13 @@ flowchart LR
     root --> t210["t210/<br/>(SoC peripheral models)"]
     root --> display["display/"]
     root --> linux["linux/<br/>kernel boot: boot.c, shim.S, run.sh"]
-    root --> tests["tests/<br/>bpmp/, ccplex/, kernelcpu/, se/, usb/, dma/, storage/, display/, joycon/, hwtest/"]
+    root --> tests["tests/<br/>bpmp/, ccplex/, kernelcpu/, se/, usb/, dma/, storage/, display/, joycon/, wifi/, hwtest/"]
 
     t210 --> mmio["mmio.{h,cpp}<br/>memory_map.h<br/>regcache.h, tegra_bl.h"]
     t210 --> dma["dma_bus.{h,cpp}<br/>Device DMA and Tegra SMMU"]
     t210 --> cpus["bpmp.{h,cpp} BPMP clock<br/>ccplex.{h,cpp} CPU0 (A57)<br/>gic.{h,cpp} GIC-400"]
     t210 --> pcie["pcie.{h,cpp}<br/>root complex + CYW4356"]
+    pcie --> wifi["bcm4356, bcm4356_msgbuf, bcm4356_wl<br/>chip memory, rings and offline Wi-Fi"]
     t210 --> se["se_engine.{h,cpp}<br/>AES-128, SHA-256, RSA, RNG"]
     t210 --> i2c["i2c3.{h,cpp}<br/>STMFTS / FTS4 touch"]
     t210 --> usb["usb.{h,cpp}<br/>USB device controllers + host PC"]
@@ -613,6 +637,8 @@ For implementation details, see [DESIGN.md](DESIGN.md).
 Heavy reliance on the work of:
 
 - [Unicorn Engine](https://www.unicorn-engine.org/) for CPU emulation.
+- [tegra_slopemu](https://github.com/alula/tegra_slopemu/tree/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/bcm4356)
+  for the BCM4356 host protocol and shared memory layout.
 - [Hekate / BDK](https://github.com/CTCaer/hekate) as peripheral and
   key-derivation reference.
 - [Lockpick_RCM](https://github.com/shchmue/Lockpick_RCM) for keyslot

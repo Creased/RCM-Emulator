@@ -32,6 +32,8 @@ flowchart TB
     mmio -->|MC registers| dma["<b>dma_bus</b><br/>Tegra SMMU and checked IRAM / DRAM access"]
     usb --> dma
     sdmmc --> dma
+    pcie --> wifi["<b>BCM4356</b><br/>Backplane, msgbuf and offline Wi-Fi"]
+    wifi -->|AFI| dma
 
     cfg -.->|writes atomics| state["<b>EmuState</b><br/>(emu_state.h)"]
     con -.->|RX inject / TX log| state
@@ -152,9 +154,61 @@ delivery to the CPU is outside this model.
 
 `writev` resolves every span before copying. XUSB submits OUT data, the
 context cursor and the event together. If a mapping fails, the guest can
-repair it and retry the pending transfer. The AFI route has bus tests ready
-for a PCIe endpoint that initiates DMA. VIC and display still use their
-existing direct RAM views.
+repair it and retry the pending transfer. The BCM4356 uses the AFI client
+for every host buffer, descriptor and host index. VIC and display still use
+their existing direct RAM views.
+
+### BCM4356 Wi-Fi
+
+The [PCIe model](t210/pcie.cpp) checks the CPU master, MSELECT, clock and
+power sequencing, lane calibration, link, secondary bus and PCI memory enable
+before decoding an endpoint BAR. Only a healthy radio responds through the
+BARs. PCI command bit 2 separately gates bus mastering.
+
+The Erista U-Boot capture of `pci bar 1.0.0` showed 32 KiB at 0x13000000
+and 4 MiB at 0x13400000. Both are relocatable 64-bit memory BARs, so the
+second region starts at PCI configuration offset 0x18 (BAR2). The 4 MiB
+region covers the full 768 KiB of TCM at offsets 0x180000 through 0x23FFFF.
+The rest of the aperture is simple writable storage.
+
+In [BAR0](t210/bcm4356.cpp), config offsets 0x80 and 0x70 select two 4 KiB
+backplane pages. The next two pages map PCIe and ChipCommon directly.
+ChipID 0x14024356 identifies revision 2 and advertises the AI bus with four
+cores. This lets a driver [select the enumeration ROM](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c#L927-L982)
+at 0x18109000 and discover ChipCommon, D11, CR4 and PCIe. The simulated CR4
+starts when software releases reset and clears CPUHALT with the clock enabled.
+The final TCM word then points to a revision 5 shared structure at 0x230000.
+
+The [message transport](t210/bcm4356_msgbuf.cpp) follows the
+[tegra_slopemu shared layout](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/bcm4356/bcm4356.c#L108-L173).
+Five common rings carry control requests, receive buffers and control, TX
+and RX completions. Up to 40 additional rings carry transmitted frames.
+Each index occupies the low 16 bits of a four-byte slot in TCM or guest
+memory. One ring slot stays free. Doorbell 0x140 processes a bounded batch
+synchronously. Doorbell 0x144 handles the D3 mailbox handshake.
+
+An IOCTL receives an ACK and one response completion. With a preposted
+buffer and room for both records, the response, ACK, completion and indices
+commit together. With a deferred buffer or a two-slot completion ring, the
+driver can retire the ACK first. Failed DMA preserves the current operation
+for retry. An associated TX and its looped-back RX commit together.
+
+The PCIe core's mailbox status (0x48, write one to clear) and mask (0x4C)
+use bit 16 for completions and bit 8 for D3 acknowledgement. INTx drives
+SPI 98. Enabling the single MSI capability routes rising edges into the
+[Tegra AFI vector registers](https://github.com/torvalds/linux/blob/master/drivers/pci/controller/pci-tegra.c#L1449-L1526)
+on [SPI 99](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/boot/dts/nvidia/tegra210.dtsi#L15-L27).
+MSI requires a matching message aperture and separate acknowledgements of
+the mailbox and AFI vector. A chip watchdog reset clears the queues and
+link state of the simulated WLAN station. Dropping WL_REG_ON also removes
+the PCIe endpoint until the next successful power-up.
+
+The [offline controller](t210/bcm4356_wl.cpp) reports one open access point
+named `RCM-Offline` on channel 6. Its BSSID is `02:43:56:00:00:01`. The station starts with
+`02:43:56:00:00:02`. It supports legacy and enhanced scans, association,
+link queries, event masks, disconnect and local Ethernet loopback. Unknown
+commands return an unsupported status. The emulator does not execute CR4
+instructions, model RF propagation or forward packets to a host interface.
 
 ### SDMMC1 (SD) and SDMMC4 (eMMC)
 

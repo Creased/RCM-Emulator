@@ -1,5 +1,8 @@
 #include "pcie.h"
+#include "bcm4356.h"
+#include "bcm4356_msgbuf.h"
 #include "ccplex.h"
+#include "gic.h"
 
 #include <cstdio>
 #include <cstring>
@@ -15,6 +18,12 @@
 #define AFI_AXI_BAR0_SZ      0x00
 #define AFI_AXI_BAR0_START   0x18
 #define AFI_FPCI_BAR0        0x30
+#define AFI_MSI_BAR_SZ       0x60
+#define AFI_MSI_FPCI_BAR_ST  0x64
+#define AFI_MSI_VEC          0x6C
+#define AFI_MSI_EN_VEC       0x8C
+#define AFI_INTR_MASK        0xB4
+#define AFI_INTR_CODE        0xB8
 #define AFI_CONFIGURATION    0xAC
 #define  AFI_CONFIGURATION_EN_FPCI (1u << 0)
 #define AFI_PCIE_CONFIG      0xF8
@@ -121,10 +130,10 @@ static constexpr uint32_t AFI_PCIE_CONFIG_RESET = 0x00103025;
 
 // Broadcom identity (brcm_hw_ids.h, brcmfmac/pcie.c).
 static constexpr uint32_t BRCM_4356_CFG0    = 0x43EC14E4;
+static constexpr uint32_t BRCM_BAR0_WINDOW2 = 0x70;
 static constexpr uint32_t BRCM_BAR0_WINDOW  = 0x80;
 static constexpr uint32_t BRCM_SI_ENUM_BASE = 0x18000000;
-// ChipCommon ChipID: id 0x4356, rev 2, package 0, 12 cores, type 0.
-static constexpr uint32_t BRCM_4356_CHIPID  = 0x0C024356;
+static constexpr uint32_t MSI_CAP = 0xA0;
 
 // ==========================================================================
 
@@ -146,6 +155,9 @@ struct PcieModel {
     // Endpoint config space, 256 bytes. Only bus 1 device 0 exists.
     uint32_t ep[64] = {};
     bool     ep_present = false;
+    DmaBus  *dma = nullptr;
+    uint32_t config_addr = 0, mailbox_mask = 0;
+    bool     msi_level = false;
 
     // Shadow of the clock controller bits the link depends on.
     uint32_t rst_u = 0xFFFFFFFF;   // everything in reset at cold start
@@ -186,31 +198,140 @@ struct PcieModel {
 };
 
 PcieModel pcie;
+Bcm4356 chip;
+Bcm4356Msgbuf msgbuf;
 
 // BAR sizing masks: a write of all-ones reads back ~(size-1) with the type
 // bits preserved, which is how any enumerator discovers how big a BAR is.
-// BAR0 is 32 KiB of registers, BAR2 the 2 MiB TCM; both are 64-bit memory
-// BARs, which is why brcmfmac calls them resource 0 and resource 2. They are
-// NOT prefetchable: a real CYW4356 in ROM phase reads BAR0 = 0x00000004
-// (hwtest's healthy-console capture), i.e. type 64-bit, prefetch clear.
+// Erista U-Boot's 'pci bar 1.0.0' reports 32 KiB and 4 MiB. Both are
+// non-prefetchable 64-bit BARs, at PCI resources 0 and 2. TCM occupies
+// chip offsets 0x180000..0x23ffff within the second aperture.
 constexpr uint32_t EP_BAR_TYPE = 0x00000004;   // 64-bit, non-prefetchable
-constexpr uint32_t EP_BAR0_MASK = ~(0x8000u - 1);
-constexpr uint32_t EP_BAR2_MASK = ~(0x200000u - 1);
+constexpr uint32_t EP_BAR0_MASK = ~(Bcm4356::Bar0Size - 1);
+constexpr uint32_t EP_BAR2_MASK = ~(Bcm4356::Bar2Size - 1);
+
+// Tegra210 routes legacy PCIe and MSI to separate GIC SPIs. INTx follows
+// the mailbox level. MSI latches one vector on a rising edge, independently
+// of the AFI interrupt mask and of the driver's mailbox acknowledgement.
+void update_irq() {
+    const uint32_t command = pcie.ep[1];
+    const bool active = pcie.ep_present && (msgbuf.status() & pcie.mailbox_mask);
+    const bool msi = pcie.ep[MSI_CAP / 4] & (1u << 16);
+    const bool intx = active && !msi && !(command & (1u << 10));
+    const uint32_t mask = pcie.afi[AFI_INTR_MASK / 4];
+    pcie.ep[1] = (command & ~(1u << 19)) | (uint32_t(intx) << 19);
+    pcie.afi[AFI_INTR_CODE / 4] = intx ? 6 : 0;
+    gic_set_spi(98, intx && (mask & 1));
+
+    const bool level = active && msi && (command & 4);
+    if (level && !pcie.msi_level) {
+        const uint32_t *cap = &pcie.ep[MSI_CAP / 4];
+        const uint64_t address = cap[1] | (uint64_t(cap[2]) << 32);
+        const uint64_t start = uint64_t(pcie.afi[AFI_MSI_FPCI_BAR_ST / 4]) << 8;
+        const uint64_t bytes = uint64_t(pcie.afi[AFI_MSI_BAR_SZ / 4]) << 12;
+        const unsigned vector = cap[3] & 255;
+        if (address >= start && address - start < bytes)
+            pcie.afi[AFI_MSI_VEC / 4 + vector / 32] |= 1u << (vector % 32);
+    }
+    pcie.msi_level = level;
+    uint32_t pending = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        pending |= pcie.afi[AFI_MSI_VEC / 4 + i] & pcie.afi[AFI_MSI_EN_VEC / 4 + i];
+    gic_set_spi(99, pending && (mask & (1u << 8)));
+}
+
+void config_write(uint32_t off, uint32_t data, uint32_t mask) {
+    if (off >= sizeof(pcie.ep)) return;
+    uint32_t &reg = pcie.ep[off / 4];
+    const uint32_t value = (reg & ~mask) | (data & mask);
+    switch (off) {
+    case 0x00: case 0x08: case 0x2C: case 0x34: case 0x40: case 0x48:
+    case 0x20: case 0x24: case 0x30: // unimplemented BARs and expansion ROM
+        return;
+    case 0x04:
+        reg = (reg & 0xFFFF0000u) | (value & 0xFFFF);
+        break;
+    case 0x10: case 0x18:
+        reg = (value & (off == 0x10 ? EP_BAR0_MASK : EP_BAR2_MASK)) | EP_BAR_TYPE;
+        return;
+    case MSI_CAP: reg = (reg & ~(1u << 16)) | (value & (1u << 16)); break;
+    case MSI_CAP + 4: reg = value & ~3u; break;
+    case MSI_CAP + 12: reg = value & 0xFFFF; break;
+    default: reg = value; return;
+    }
+    update_irq();
+}
+
+bool core_read(uint32_t off, uint32_t &value) {
+    switch (off) {
+    case 0x048: value = msgbuf.status(); break;
+    case 0x04C: value = pcie.mailbox_mask; break;
+    case 0x120: value = pcie.config_addr; break;
+    case 0x124:
+        value = pcie.config_addr < sizeof(pcie.ep) ? pcie.ep[pcie.config_addr / 4] : 0;
+        break;
+    default: return false;
+    }
+    return true;
+}
+
+bool core_write(uint32_t off, uint32_t value, uint32_t mask) {
+    switch (off) {
+    case 0x048: msgbuf.acknowledge(value); break;
+    case 0x04C: pcie.mailbox_mask = (pcie.mailbox_mask & ~mask) | value; break;
+    case 0x120:
+        pcie.config_addr = ((pcie.config_addr & ~mask) | value) & 0xFFC;
+        return true;
+    case 0x124: config_write(pcie.config_addr, value, mask); return true;
+    case 0x140:
+        if (pcie.ep[1] & 4) msgbuf.doorbell(); // PCI bus mastering
+        break;
+    case 0x144: msgbuf.power_mailbox(); break;
+    default: return false;
+    }
+    update_irq();
+    return true;
+}
+
+void cr4_running(bool running) {
+    if (running && pcie.dma) {
+        msgbuf.start(chip, *pcie.dma);
+    } else {
+        msgbuf.stop();
+        pcie.mailbox_mask = pcie.config_addr = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            pcie.afi[AFI_MSI_VEC / 4 + i] = 0;
+    }
+    update_irq();
+}
 
 void ep_init() {
+    chip.bind({core_read, core_write, cr4_running});
+    cr4_running(false);
+    chip.reset();
     memset(pcie.ep, 0, sizeof(pcie.ep));
     pcie.ep[0x00 / 4] = BRCM_4356_CFG0;          // 14E4:43EC
     pcie.ep[0x04 / 4] = 0x00100000;              // status: capability list
     pcie.ep[0x08 / 4] = 0x02800003;              // network controller, rev 03
     pcie.ep[0x0C / 4] = 0x00000000;              // header type 0
     pcie.ep[0x10 / 4] = EP_BAR_TYPE;             // BAR0 lo: 32 KiB registers
-    pcie.ep[0x18 / 4] = EP_BAR_TYPE;             // BAR2 lo: 2 MiB TCM
+    pcie.ep[0x18 / 4] = EP_BAR_TYPE;             // BAR2 lo: 4 MiB chip memory
     pcie.ep[0x2C / 4] = 0x435614E4;              // subsystem 14E4:4356
     pcie.ep[0x34 / 4] = 0x00000040;              // capabilities pointer
     pcie.ep[0x3C / 4] = 0x00000100;              // INTA
-    pcie.ep[0x40 / 4] = 0x48030001;              // PM cap, next 0x48
-    pcie.ep[0x48 / 4] = 0x00020010;              // PCIe cap, endpoint, next 0
+    pcie.ep[0x40 / 4] = 0x00034801;              // PM v3, next capability at 0x48
+    pcie.ep[0x48 / 4] = 0x00020010 | (MSI_CAP << 8);
+    pcie.ep[MSI_CAP / 4] = 0x00800005;           // one 64-bit MSI, disabled
+    pcie.ep[0x88 / 4] = 0x80;                   // SPROM control
     pcie.ep[BRCM_BAR0_WINDOW / 4] = BRCM_SI_ENUM_BASE;
+}
+
+void disconnect() {
+    pcie.rp[1].link = false;
+    if (pcie.ep_present) {
+        pcie.ep_present = false;
+        ep_init();
+    }
 }
 
 bool radio_fitted(EmuState *state) {
@@ -342,6 +463,7 @@ void link_update(EmuState *state, int port) {
         printf("[pcie] root port %d: link UP, gen1 x1 (%s WLAN)\n", port,
                wifi_radio_name(state->wifi_radio.load()));
     } else {
+        if (port == 1) disconnect();
         printf("[pcie] root port %d: link down\n", port);
     }
     fflush(stdout);
@@ -370,16 +492,37 @@ bool ep_reachable(EmuState *state) {
     return ((bus >> 8) & 0xFF) == 1;
 }
 
+// Both BARs are 64-bit. A nonzero high word cannot match an address in
+// Tegra's 32-bit non-prefetchable aperture, even if the low word matches.
+int decode_bar(EmuState *state, uint32_t &address) {
+    link_update(state, 1);
+    if (!ep_reachable(state) || !(pcie.ep[1] & 2) || !radio_core_alive(state))
+        return -1;
+    for (unsigned bar : {0u, 2u}) {
+        const uint32_t mask = bar == 0 ? EP_BAR0_MASK : EP_BAR2_MASK;
+        const uint32_t base = pcie.ep[4 + bar] & mask;
+        if (!pcie.ep[5 + bar] && base && (address & mask) == base) {
+            address -= base;
+            return bar;
+        }
+    }
+    return -1;
+}
+
+uint32_t lane_mask(unsigned size, uint64_t addr) {
+    return (UINT32_MAX >> (8 * (4 - size))) << (8 * (addr & 3));
+}
+
 } // namespace
 
 // ==========================================================================
 
 void pcie_reset(EmuState *state) {
     pcie = PcieModel();
+    pcie.dma = state ? &state->dma : nullptr;
     ep_init();
     pcie.mselect[0] = MSELECT_CONFIG_RESET;
     pcie.afi[AFI_PCIE_CONFIG / 4] = AFI_PCIE_CONFIG_RESET;
-    (void)state;
 }
 
 bool pcie_mselect_up() { return mselect_up(); }
@@ -388,6 +531,7 @@ void pcie_set_powergate(bool ungated) {
     if (pcie.powergated == !ungated)
         return;
     pcie.powergated = !ungated;
+    if (!ungated) disconnect();
     printf("[pcie] PCIE power partition %s\n", ungated ? "ungated" : "gated");
     fflush(stdout);
 }
@@ -400,8 +544,7 @@ void pcie_wl_reg_on(EmuState *state, bool level) {
         pcie.wl_on_us = state->emu_usec;
     } else {
         // Section dropped: the link cannot survive it.
-        pcie.rp[1].link = false;
-        pcie.ep_present = false;
+        disconnect();
     }
     printf("[pcie] WL_REG_ON %s (%s WLAN)\n", level ? "HIGH - POR starts" : "LOW",
            wifi_radio_name(state->wifi_radio.load()));
@@ -435,6 +578,7 @@ void pcie_car_write(EmuState *state, uint32_t offset, uint32_t val) {
     default: break;
     }
     // MSELECT out of reset is one of the things CPU0 waits on.
+    if (pcie.ep_present && link_blocked(state, 1)) disconnect();
     if (!mselect_was_up && mselect_up())
         ccplex_preconditions_changed(state);
 }
@@ -630,10 +774,19 @@ static uint32_t afi_read(EmuState *state, uint32_t off) {
     return pcie.afi[(off & 0x7FC) / 4];
 }
 
-static void afi_write(EmuState *state, uint32_t off, uint32_t val) {
+static void afi_write(EmuState *state, uint32_t off, uint32_t val, uint32_t mask) {
     off &= 0x7FC;
     uint32_t prev = pcie.afi[off / 4];
+    if (off >= AFI_MSI_VEC && off < AFI_MSI_EN_VEC) {
+        pcie.afi[off / 4] &= ~(val & mask); // Vector W1C is separate from mailbox W1C.
+        update_irq();
+        return;
+    }
+    val = (prev & ~mask) | (val & mask);
     pcie.afi[off / 4] = val;
+    if ((off >= AFI_MSI_EN_VEC && off < AFI_CONFIGURATION) ||
+        off == AFI_INTR_MASK || off == AFI_INTR_CODE)
+        update_irq();
 
     if (off == AFI_PEX0_CTRL || off == AFI_PEX1_CTRL) {
         int port = (off == AFI_PEX1_CTRL) ? 1 : 0;
@@ -647,12 +800,14 @@ static void afi_write(EmuState *state, uint32_t off, uint32_t val) {
         if (!(val & AFI_PEX_CTRL_RST)) {
             rp.rst_us = 0;
             rp.link = false;
+            if (port == 1) disconnect();
         }
         link_report_block(state, port);
     }
+    if (pcie.ep_present && link_blocked(state, 1)) disconnect();
 }
 
-uint32_t pcie_read(EmuState *state, uint64_t addr) {
+uint32_t pcie_read(EmuState *state, uint64_t addr, unsigned size) {
     if (bpmp_pcie_denied(addr))
         return 0xFFFFFFFF;
 
@@ -669,37 +824,41 @@ uint32_t pcie_read(EmuState *state, uint64_t addr) {
         uint32_t off = (uint32_t)(addr & 0xFFC);
         link_update(state, port);
         RootPort &rp = pcie.rp[port];
+        uint32_t value = rp.reg[off / 4];
 
         switch (off) {
         case 0x00:  // NVIDIA root port, one device ID per port
-            return port ? 0x0FAF10DE : 0x0FAE10DE;
+            value = port ? 0x0FAF10DE : 0x0FAE10DE;
+            break;
         case 0x08:  // PCI-to-PCI bridge, revision A1
-            return 0x060400A1;
+            value = 0x060400A1;
+            break;
         case 0x0C:  // header type 1
-            return 0x00010000;
+            value = 0x00010000;
+            break;
         case RP_VEND_XP:
-            return rp.reg[off / 4] | (rp.link ? RP_VEND_XP_DL_UP : 0);
+            if (rp.link) value |= RP_VEND_XP_DL_UP;
+            break;
         case RP_LINK_CONTROL_STATUS:
             // The CYW4356 is a Gen1 x1 endpoint even with Gen2 enabled on
             // the root port (datasheet s10.2: "PCIe v3.0 ... running at Gen1
             // speeds"), so speed = 1 and width = 1.
-            if (!rp.link)
-                return rp.reg[off / 4] & 0xFFFF;
+            value &= 0xFFFF;
             // LNKSTA 0x3011 on hardware: gen1, x1, Slot Clock
             // Configuration (bit 28 - the endpoint runs off the refclk the
             // root port drives) and Data Link Layer Link Active.
-            return (rp.reg[off / 4] & 0xFFFF) | RP_LINK_DL_ACTIVE |
-                   (1u << 28) | (1u << 16) | (1u << 20);
-        default:
-            return rp.reg[off / 4];
+            if (rp.link)
+                value |= RP_LINK_DL_ACTIVE | (1u << 28) | (1u << 16) | (1u << 20);
+            break;
         }
+        return value >> (8 * (addr & 3));
     }
 
     if (addr >= PCIE_PADS_BASE && addr < PCIE_PADS_BASE + 0x800)
         return pcie.pads[((uint32_t)(addr - PCIE_PADS_BASE) & 0x7FC) / 4];
 
     if (addr >= PCIE_AFI_BASE && addr < PCIE_AFI_BASE + 0x800)
-        return afi_read(state, (uint32_t)(addr - PCIE_AFI_BASE));
+        return afi_read(state, (uint32_t)(addr - PCIE_AFI_BASE)) >> (8 * (addr & 3));
 
     // Type-1 extended configuration aperture. Only bus 1 device 0 exists,
     // and only once the root port has a secondary bus number and a link.
@@ -714,45 +873,24 @@ uint32_t pcie_read(EmuState *state, uint64_t addr) {
             return 0xFFFFFFFF;          // unsupported request -> all ones
         if (reg >= sizeof(pcie.ep))
             return 0;                   // no extended capabilities
-        return pcie.ep[reg / 4];
+        return pcie.ep[reg / 4] >> (8 * (addr & 3));
     }
 
-    // BAR0 backplane window. This is the read that separates a live WLAN die
-    // from a PCIe front-end whose radio is dead, so it is gated on the
-    // endpoint actually having been given a memory window and MEM enable.
     if (addr >= PCIE_MEM_BASE && addr < PCIE_MEM_BASE + PCIE_MEM_MODEL_SIZE) {
-        link_update(state, 1);
-        if (!ep_reachable(state))
-            return 0xFFFFFFFF;
-        if (!(pcie.ep[0x04 / 4] & 0x2))                 // MEM space disabled
-            return 0xFFFFFFFF;
-        // Decode against wherever software put the BARs: BAR0 is the 32 KiB
-        // register window (backplane window in its first 4 KiB, core
-        // registers above), BAR2 the 2 MiB TCM. Anything else is claimed by
-        // no function: all ones.
-        uint32_t a32 = (uint32_t)addr;
-        uint32_t bar0 = pcie.ep[0x10 / 4] & EP_BAR0_MASK;
-        uint32_t bar2 = pcie.ep[0x18 / 4] & EP_BAR2_MASK;
-        bool in_bar0 = bar0 && (a32 & EP_BAR0_MASK) == bar0;
-        bool in_bar2 = bar2 && (a32 & EP_BAR2_MASK) == bar2;
-        if (!in_bar0 && !in_bar2)
-            return 0xFFFFFFFF;
-        if (!radio_core_alive(state))
-            return 0xFFFFFFFF;          // front-end answers, the die does not
-        if (in_bar2 || (a32 - bar0) >= 0x1000)
-            return 0;                   // modelled as quiet registers / RAM
-
-        uint32_t win = pcie.ep[BRCM_BAR0_WINDOW / 4] & ~0xFFFu;
-        uint32_t bp = win + ((a32 - bar0) & 0xFFF);
-        if (bp == BRCM_SI_ENUM_BASE)
-            return BRCM_4356_CHIPID;
-        return 0;
+        uint32_t off = uint32_t(addr);
+        switch (decode_bar(state, off)) {
+        case 0:
+            return chip.bar0_read(off, pcie.ep[BRCM_BAR0_WINDOW / 4],
+                                  pcie.ep[BRCM_BAR0_WINDOW2 / 4], size);
+        case 2: return chip.bar2_read(off, size);
+        default: return UINT32_MAX;
+        }
     }
 
     return 0;
 }
 
-void pcie_write(EmuState *state, uint64_t addr, uint32_t val) {
+void pcie_write(EmuState *state, uint64_t addr, uint32_t val, unsigned size) {
     if (bpmp_pcie_denied(addr))
         return;
 
@@ -766,9 +904,12 @@ void pcie_write(EmuState *state, uint64_t addr, uint32_t val) {
     if (addr >= PCIE_RP0_BASE && addr < PCIE_RP0_BASE + 0x2000) {
         int port = (addr >= PCIE_RP1_BASE) ? 1 : 0;
         uint32_t off = (uint32_t)(addr & 0xFFC);
+        const uint32_t mask = lane_mask(size, addr);
+        uint32_t &word = pcie.rp[port].reg[off / 4];
+        val = (word & ~mask) | ((val << (8 * (addr & 3))) & mask);
         if (off == RP_VEND_XP)
             val &= ~RP_VEND_XP_DL_UP;   // read-only: the link state
-        pcie.rp[port].reg[off / 4] = val;
+        word = val;
         return;
     }
 
@@ -778,34 +919,28 @@ void pcie_write(EmuState *state, uint64_t addr, uint32_t val) {
     }
 
     if (addr >= PCIE_AFI_BASE && addr < PCIE_AFI_BASE + 0x800) {
-        afi_write(state, (uint32_t)(addr - PCIE_AFI_BASE), val);
+        afi_write(state, uint32_t(addr - PCIE_AFI_BASE), val << (8 * (addr & 3)),
+                  lane_mask(size, addr));
         return;
     }
 
     if (addr >= PCIE_CS_BASE && addr < PCIE_CS_BASE + PCIE_CS_MODEL_SIZE) {
-        uint32_t a = (uint32_t)(addr - PCIE_CS_BASE);
-        uint32_t bus = (a >> 16) & 0xFF, dev = (a >> 11) & 0x1F;
-        uint32_t fn = (a >> 8) & 0x7;
+        uint32_t a = uint32_t(addr - PCIE_CS_BASE);
+        link_update(state, 1);
+        if ((a & 0xFFFF00) != 0x10000 || !ep_reachable(state))
+            return;
         uint32_t reg = ((a >> 16) & 0xF00) | (a & 0xFC);
-        if (bus != 1 || dev != 0 || fn != 0 || !ep_reachable(state) ||
-            reg >= sizeof(pcie.ep))
-            return;
-        switch (reg) {
-        case 0x04:                       // command: only the low half is RW
-            pcie.ep[reg / 4] = (pcie.ep[reg / 4] & 0xFFFF0000u) | (val & 0xFFFF);
-            return;
-        case 0x00: case 0x08: case 0x2C: // read-only identity
-            return;
-        case 0x10: case 0x18: {          // BARs keep their type bits
-            uint32_t mask = (reg == 0x10) ? EP_BAR0_MASK : EP_BAR2_MASK;
-            pcie.ep[reg / 4] = (val & mask) | EP_BAR_TYPE;
-            return;
-        }
-        default:
-            pcie.ep[reg / 4] = val;
-            return;
+        config_write(reg, val << (8 * (addr & 3)), lane_mask(size, addr));
+        return;
+    }
+    if (addr >= PCIE_MEM_BASE && addr < PCIE_MEM_BASE + PCIE_MEM_MODEL_SIZE) {
+        uint32_t off = uint32_t(addr);
+        switch (decode_bar(state, off)) {
+        case 0:
+            chip.bar0_write(off, val, pcie.ep[BRCM_BAR0_WINDOW / 4],
+                            pcie.ep[BRCM_BAR0_WINDOW2 / 4], size);
+            break;
+        case 2: chip.bar2_write(off, val, size); break;
         }
     }
-    // Writes into the BAR0 window are accepted and dropped: nothing this
-    // payload does needs the backplane to be writable.
 }

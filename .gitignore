@@ -5,6 +5,8 @@ tests/joycon/transport
 tests/storage/block_image
 tests/bpmp/events
 tests/dma/bus
+tests/wifi/commands
+tests/wifi/transport
 tests/display/color
 tests/display/timing
 *.o

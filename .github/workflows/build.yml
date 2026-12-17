@@ -45,7 +45,7 @@ jobs:
           grep -q "RCM Payload Emulator" out.txt \
             || { echo "banner missing - binary did not start"; exit 1; }
 
-      - name: CPU, SE, USB, display and wired Joy-Con regressions
+      - name: CPU and peripheral regressions
         # Small self-contained payloads. One boots CPU0 through bdk's
         # ccplex_boot_cpu0() register sequence: an unpowered release must be
         # refused, a powered one must run an AArch64 blob at EL3, and WFE must
@@ -55,6 +55,7 @@ jobs:
         # back and write, and serves the disk over NBD (on a localhost port)
         # to a Python client. Check the stock and portable display frames
         # pixel for pixel and exercise both rails through the guest UARTs.
+        # The offline Wi-Fi driver runs on CPU0 and checks PCIe DMA and IRQs.
         run: make test
 
       - name: hwtest end to end
@@ -78,6 +79,7 @@ jobs:
             tests/storage/out.log
             tests/bpmp/out.log
             tests/dma/out.log
+            tests/wifi/out_*.log
             tests/se/out.log
             tests/usb/out_*.log
             tests/hwtest/out.log

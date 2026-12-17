@@ -74,7 +74,7 @@ WIN_CXXFLAGS = -Wall -g -O2 -std=c++17 -MMD -MP -I. -I$(IMGUI_DIR)              
 WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -limm32 -lole32 -loleaut32 -lversion -lsetupapi -lcfgmgr32            -lcomdlg32 -lgdi32 -lrpcrt4 -lws2_32 -luuid -lshell32 -ladvapi32 -luser32
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
-.PHONY: all clean windows test test-display test-storage test-bpmp test-dma
+.PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi
 
 all: $(OUTPUT)
 
@@ -147,6 +147,17 @@ tests/se/payload.bin: tests/se/payload.c tests/se/vectors.h tests/se/link.ld
 tests/dma/bus: tests/dma/bus.cpp t210/dma_bus.o t210/dma_bus.h t210/memory_map.h
 	$(CXX) $(CXXFLAGS) -o $@ $< t210/dma_bus.o
 
+WIFI_HOST = tests/wifi/commands tests/wifi/transport
+WIFI_OBJECTS = t210/bcm4356.o t210/bcm4356_msgbuf.o t210/bcm4356_wl.o t210/dma_bus.o
+tests/wifi/commands: tests/wifi/commands.cpp t210/bcm4356_wl.o
+	$(CXX) $(CXXFLAGS) -o $@ $^
+
+tests/wifi/transport: tests/wifi/transport.cpp $(WIFI_OBJECTS)
+	$(CXX) $(CXXFLAGS) -o $@ $^
+
+tests/wifi/payload.bin: tests/wifi/build.sh tests/wifi/payload.c tests/wifi/cpu0.c tests/wifi/cpu0.ld tests/ccplex/link.ld
+	sh tests/wifi/build.sh
+
 tests/dma/sdmmc.bin: tests/dma/sdmmc.c tests/ccplex/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -T tests/ccplex/link.ld -o $(@:.bin=.elf) $<
 	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
@@ -196,7 +207,12 @@ test-dma: $(OUTPUT) tests/dma/bus tests/dma/sdmmc.bin $(USB_PAYLOADS)
 	sh tests/dma/run.sh ./$(OUTPUT) tests/dma
 	sh tests/usb/run.sh ./$(OUTPUT) tests/usb
 
-test: test-display test-storage test-bpmp test-dma tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
+test-wifi: $(OUTPUT) $(WIFI_HOST) tests/wifi/payload.bin
+	./tests/wifi/commands
+	./tests/wifi/transport
+	sh tests/wifi/run.sh ./$(OUTPUT) tests/wifi/payload.bin
+
+test: test-display test-storage test-bpmp test-dma test-wifi tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
@@ -213,6 +229,7 @@ clean:
 	      tests/storage/payload.elf tests/storage/payload.bin tests/storage/out.log \
 	      tests/storage/block_image tests/storage/block_image.d \
 	      tests/dma/bus tests/dma/bus.d tests/dma/sdmmc.elf tests/dma/sdmmc.bin tests/dma/out.log \
+	      $(WIFI_HOST) $(WIFI_HOST:%=%.d) tests/wifi/payload.bin tests/wifi/out_*.log \
 	      $(BPMP_PAYLOADS) $(BPMP_PAYLOADS:.bin=.elf) tests/bpmp/events tests/bpmp/events.d tests/bpmp/out.log \
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \
 	      tests/usb/payload_*.elf tests/usb/payload_*.bin tests/usb/out_*.log \
