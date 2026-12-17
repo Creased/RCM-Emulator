@@ -899,7 +899,7 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
       (esr >> 26) != ec)
     return false;
 #else
-  // Stock 2.1 lacks that query. Require a single aligned integer access
+  // Stock 2.1 lacks that query. Require an aligned integer access
   // with an unambiguous address and a fault proven by the guest tables.
   uint32_t insn;
   if (!read_insn(uc, pc, &insn))
@@ -907,6 +907,7 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
   unsigned rn = (insn >> 5) & 31;
   unsigned scale = insn >> 30;
   bool write = !(insn & (1u << 22));
+  bool pair = false;
   int offset = 0;
   if ((insn & 0x3F800000u) == 0x39000000u) {        // STR/LDR unsigned offset
     offset = ((insn >> 10) & 4095) << scale;
@@ -918,6 +919,18 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
       offset = (insn >> 12) & 511;
       if (offset >= 256)
         offset -= 512;
+    }
+  } else if ((insn & 0x7E000000u) == 0x28000000u) { // STP/LDP, W or X
+    unsigned mode = (insn >> 23) & 3;
+    unsigned rt = insn & 31, rt2 = (insn >> 10) & 31;
+    if (!mode || (!write && rt == rt2) ||
+        (mode != 2 && rn != 31 && (rn == rt || rn == rt2)))
+      return false;                 // non-temporal or unpredictable overlap
+    pair = true;
+    scale = 2 + (insn >> 31);
+    if (mode != 1) {                // post-index uses the original base
+      int imm = (insn >> 15) & 127;
+      offset = (imm < 64 ? imm : imm - 128) * (1 << scale);
     }
   } else if ((insn & 0x3FFF7C00u) != 0x085F7C00u) { // LDXR/LDAXR, no offset
     return false;
@@ -934,8 +947,18 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
     return false;
   AbortCheck check{write, user, false};
   uint64_t pa;
-  if (walk_va(uc, far, &pa, &check) || !check.dfsc)
-    return false;                   // valid mapping or insufficient evidence
+  if (walk_va(uc, far, &pa, &check)) {
+    // Only the second element can have faulted. It must be on the next
+    // page and the first element must have ordinary RAM backing.
+    unsigned width = 1u << scale;
+    if (!pair || (far & 4095) != 4096 - width || !host_ptr(pa, width))
+      return false;
+    far += width;
+    if (walk_va(uc, far, &pa, &check))
+      return false;
+  }
+  if (!check.dfsc)
+    return false;                   // insufficient evidence
   uint32_t esr = (ec << 26) | (1u << 25) | (write << 6) | check.dfsc;
 #endif
   if (!take_exception(uc, pc, EXC_SYNC, esr, far))

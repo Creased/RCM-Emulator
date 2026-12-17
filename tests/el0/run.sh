@@ -23,5 +23,5 @@ grep -Fxq "[uartB] el0 result=00000001 svc=5600A51C irq=0000001B $faults" "$LOG"
     fail "mailbox result (failure line in hex)"
 echo "  ok    EL0 $name SVC, timer IRQ, banked stacks and ERET"
 if [ "$name" = mmu ]; then
-    echo "  ok    EL0 L2 translation faults on load, store and fetch"
+    echo "  ok    EL0 L2 translation faults on load, store, register pairs and fetch"
 fi

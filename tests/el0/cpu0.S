@@ -123,6 +123,42 @@ load_fix:
 store:  str     w15, [x10]
         b       missed
 store_fix:
+        /* A stack frame can land on a new page before the first syscall.
+         * The trapping pair must leave its base and destinations intact. */
+        ldr     x10, =0x100201100
+        add     x16, x10, #16
+        adr     x9, pair_store
+        adr     x12, pair_store_fix
+pair_store:
+        stp     x29, x30, [x16, #-16]!
+        b       missed
+pair_store_fix:
+        sub     x4, x16, #16
+        cmp     x4, x10
+        FAIL_IF(ne)
+        mov     w13, #3
+        ldr     w11, =0x92000006
+        adr     x9, pair_load
+        adr     x12, pair_load_fix
+pair_load:
+        ldp     w15, w16, [x10], #8
+        b       missed
+pair_load_fix:
+        cmp     w15, #0x321
+        FAIL_IF(ne)
+        sub     x4, x16, #16
+        cmp     x4, x10
+        FAIL_IF(ne)
+        /* The first word is backed, the second starts an unmapped page.
+         * FAR must name that second word. */
+        ldr     x10, =0x100200000
+        sub     x16, x10, #8
+        adr     x9, pair_cross
+        adr     x12, pair_cross_fix
+pair_cross:
+        ldp     x6, x7, [x16]
+        b       missed
+pair_cross_fix:
         mov     w13, #5
         ldr     x10, =0x100400000
         ldr     w11, =0x82000006        /* instruction fetch */

@@ -376,8 +376,9 @@ On Unicorn 2.1, a verified translation or write-permission fault enters the
 EL1h synchronous vector. The guest can repair the mapping and retry at ELR,
 or supply a fixup address. The stock engine exposes the PC before exception
 entry but leaves FAR and ESR unchanged. RCM decodes aligned integer loads
-and stores with immediate offsets, LDXR and LDAXR, and checks the guest's
-4 KiB stage-1 tables. An ambiguous fault stops the CPU. A valid translation
+and stores with immediate offsets, including LDP and STP, plus LDXR and
+LDAXR. It checks the guest's 4 KiB stage-1 tables for the faulting address.
+An ambiguous fault stops the CPU. A valid translation
 to an unbacked physical address remains a separate bus error.
 
 The optional [Unicorn 2.1.3 patch](linux/unicorn-2.1.3.patch) exposes the
