@@ -1,8 +1,19 @@
 #!/bin/sh
-# Builds tests/kernelcpu/payload.bin: cpu0.S with an AArch64 assembler,
+# Usage: sh tests/kernelcpu/build.sh [portable]
+# Builds payload.bin or payload_portable.bin from the same AArch64 source,
 # embedded as a word array into the BPMP payload built with arm-none-eabi.
 set -e
 D=$(dirname "$0")
+case ${1:-} in
+    '')       suffix=; set -- ;;
+    portable) suffix=_portable; set -- -DKCPU_PORTABLE ;;
+    *) echo "usage: $0 [portable]" >&2; exit 2 ;;
+esac
+
+# Keep both stages private to this build, even under make -j.
+work=$(mktemp -d "$D/.kernelcpu.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
 # devkitPro when it is installed, else the distribution's cross compilers
 # (gcc-aarch64-linux-gnu, gcc-arm-none-eabi), as on CI.
 DKP=${DEVKITPRO:-/opt/devkitpro}
@@ -14,10 +25,10 @@ if [ -z "$ARM" ]; then
     ARM=arm-none-eabi-
     if [ -x "$DKP/devkitARM/bin/arm-none-eabi-gcc" ]; then ARM=$DKP/devkitARM/bin/arm-none-eabi-; fi
 fi
-${A64}gcc -c -o "$D/cpu0.o" "$D/cpu0.S"
-${A64}ld -Ttext=0xA0000000 -o "$D/cpu0.elf" "$D/cpu0.o"
-${A64}objcopy -O binary "$D/cpu0.elf" "$D/cpu0.bin"
-python3 - "$D/cpu0.bin" "$D/cpu0_blob.h" <<'PY'
+"${A64}gcc" "$@" -c -o "$work/cpu0.o" "$D/cpu0.S"
+"${A64}ld" -Ttext=0xA0000000 -o "$work/cpu0.elf" "$work/cpu0.o"
+"${A64}objcopy" -O binary "$work/cpu0.elf" "$work/cpu0.bin"
+python3 - "$work/cpu0.bin" "$work/cpu0_blob.h" <<'PY'
 import sys, struct
 b = open(sys.argv[1], "rb").read()
 b += b"\0" * (-len(b) % 4)
@@ -28,7 +39,8 @@ with open(sys.argv[2], "w") as f:
         f.write("    " + ", ".join("0x%08x" % x for x in w[i:i + 6]) + ",\n")
     f.write("};\n")
 PY
-${ARM}gcc -march=armv4t -marm -Os -ffreestanding -nostdlib -fno-builtin -I"$D" \
-    -T "$D/link.ld" -o "$D/payload.elf" "$D/payload.c"
-${ARM}objcopy -O binary "$D/payload.elf" "$D/payload.bin"
-echo "built $D/payload.bin"
+"${ARM}gcc" "$@" -march=armv4t -marm -Os -ffreestanding -nostdlib -fno-builtin -I"$work" \
+    -T "$D/link.ld" -o "$work/payload.elf" "$D/payload.c"
+"${ARM}objcopy" -O binary "$work/payload.elf" "$work/payload.bin"
+mv "$work/payload.bin" "$D/payload$suffix.bin"
+echo "built $D/payload$suffix.bin"

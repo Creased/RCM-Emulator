@@ -4,6 +4,7 @@
 EMU=${1:-./rcm_emu}
 PAYLOAD=${2:-tests/ccplex/payload.bin}
 LOG=${LOG:-tests/ccplex/out.log}
+. "$(dirname "$0")/../isolated.sh"
 
 SDL_VIDEODRIVER=dummy RCM_EMU_NO_AUDIO=1 timeout 120 "$EMU" "$PAYLOAD" \
     > "$LOG" 2>&1
@@ -80,7 +81,7 @@ fexpect() {
     fi
 }
 run_fault() {
-    FLOG=tests/ccplex/out_fault_$1.log
+    FLOG=$(dirname "$LOG")/out_fault_$1.log
     SDL_VIDEODRIVER=dummy RCM_EMU_NO_AUDIO=1 timeout 120 "$EMU" "$PAYLOAD" \
         --oem erista --fault "$1" > "$FLOG" 2>&1
     fstatus=$?

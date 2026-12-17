@@ -228,25 +228,42 @@ initialisation.
 ## Tests
 
 ```bash
-make test                                   # CCPLEX, kernel CPU, SE, USB + display regression payloads (arm-none-eabi-gcc, aarch64 gcc, python3)
+make test                                   # CPU, SE, USB and display (arm-none-eabi-gcc, AArch64 GCC, Python 3)
 tests/hwtest/build.sh build-hwtest          # build hwtest-rcm (+ gcc-aarch64-linux-gnu)
 tests/hwtest/run.sh ./rcm_emu build-hwtest/hwtest-rcm/build/hwtest.bin
 ```
 
-`make test` runs small self-contained payloads: one boots CPU0 and checks the
-refusal of an unpowered release, the EL3 entry, the mailbox, a stopped clock,
-WFE parking and the reset, then runs again with a dead CPU rail and dead
-bucks (`--fault`) and checks the RAM repair is held and the core stays dark;
-one drops CPU0 to EL1 and checks it takes timer interrupts through the GIC,
-a BRK into its own vector and a PSCI call over SMC;
-one checks the Security Engine's RSA, SHA-256, AES
-and RNG against vectors computed in Python; one brings up a USB mass storage
-gadget on each device controller (and a HID gadget) for the `--usb-host` PC to
-enumerate, read back and write, and serves it over NBD to a Python client;
-one drives the display controller and VIC and
-compares the frame pixel for pixel. The hwtest scripts run hwtest-rcm's whole
-hardware sweep headless and check that the CPU0-driven Wi-Fi probe enumerates
-the endpoint. CI runs both.
+The test runners start the emulator in temporary directories, so nearby
+`rcm_emu.ini` and `sd.img` files stay out of the tests. The emulator and guest
+paths are resolved before changing directories. Use absolute paths for any
+additional input files. Logs stay under `tests/`.
+
+- **CPU** checks power and clock gating, reset, WFE, fault injection, EL1
+  exceptions and timer interrupts. The stock kernel guest also tests PSCI.
+  The portable variant assigns PPI 27 to Group 1 and sets the priority mask
+  at EL3 so it can test the timer without EL3 firmware.
+- **SE and USB** check crypto vectors, USB mass storage, HID and NBD.
+- **Display** compares all pixels of six stock frames, six with explicit
+  display startup and VIC configuration, and two with CPU-written tiled
+  input. Portable cases 3–5 also check raw VIC output before scanout.
+
+The separate hwtest sweep checks the CPU0-driven Wi-Fi probe and other
+hardware diagnostics. It waits up to 9.5 seconds of guest time for UART-B
+to print `[boot] launcher enter`, then presses Power 500 ms later. With no
+marker it presses Power at 10 seconds. Set `HWTEST_INPUT="3000 P"` to force
+the original timing.
+
+### Comparing portable guests
+
+The portable variants use the same test patterns and assertions as the stock
+ones. To check a QMP P6 capture of `tests/display/payload_cpu_4.bin`, run
+`python3 tests/display/check.py 4 frame.ppm`. On the
+[tegra_slopemu reference revision](https://github.com/alula/tegra_slopemu/tree/324cc32a16899d700e7e5e66bf3660f88b1cc398),
+the comparison found differences in the stopped CPU clock, the stock PSCI
+call and portable display cases 3, 4 and 6. The VIC round trip in case 5
+matched, but its CPU-written input variant differed. Keep the CPU-generated
+inputs and direct output checks independent so matching read and write errors
+cannot hide each other. RCM runs every case under Unicorn.
 
 ## Mounting a gadget's disk
 
@@ -340,6 +357,10 @@ Per-port TX log + RX FIFO storage lives in
 [emu_state.h](emu_state.h)::EmuState. Both the CPU emulation and ImGui
 rendering run on the main thread between SDL polls, so no locking is
 needed.
+
+The script event `0 WAIT_UART 9500 [boot] launcher enter, +500 P` pauses
+the script clock for a UART-B text marker or the timeout in milliseconds
+(1–65535). Subsequent times include that pause.
 
 ## Controls
 

@@ -6,15 +6,18 @@
 # hwtest sits in its pager once the sweep is dumped, so the run is ended as
 # soon as the dump's last line appears (with a hard timeout behind it).
 EMU=${1:-./rcm_emu}
-BIN=${2:-build-hwtest/hwtest-rcm/build/hwtest.bin}
+PAYLOAD=${2:-build-hwtest/hwtest-rcm/build/hwtest.bin}
 # Anything after the two positional arguments goes to the emulator. (A bare
 # `shift 2` with fewer than two arguments makes dash exit on the spot.)
 [ $# -ge 2 ] && shift 2 || set --
 LOG=${LOG:-tests/hwtest/out.log}
 LIMIT=${LIMIT:-300}
+. "$(dirname "$0")/../isolated.sh"
 
-# POWER at 3 s picks "Hardware test" on hwtest's launcher.
-SDL_VIDEODRIVER=dummy RCM_EMU_NO_AUDIO=1 "$EMU" "$BIN" --input-script "3000 P" "$@" \
+# Let the launcher draw and finish debouncing. Older builds without a
+# launcher trace fall back to a timed press. HWTEST_INPUT overrides both.
+script=${HWTEST_INPUT:-"0 WAIT_UART 9500 [boot] launcher enter, +500 P"}
+SDL_VIDEODRIVER=dummy RCM_EMU_NO_AUDIO=1 "$EMU" "$PAYLOAD" --input-script "$script" "$@" \
     > "$LOG" 2>&1 &
 pid=$!
 t=0

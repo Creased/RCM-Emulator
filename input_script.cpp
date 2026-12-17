@@ -26,6 +26,9 @@
 //   sends a file's raw contents through that port, as UARTFILE does on
 //   UART-B.
 //
+//     <when> WAIT_UART <timeout_ms> <marker>
+//   Pause the script clock until UART-B prints the marker or time runs out.
+//
 //     <when> SNAP <file>
 //
 //   writes the next frame the display shows to <file>, raw like last_fb.rgba
@@ -58,14 +61,15 @@
 
 namespace {
 
-enum class Key { Power, VolUp, VolDown, Uart, UartFile, UsbSer, UsbSerFile, Tap, Snap };
-
+enum class Key { Power, VolUp, VolDown, Uart, UartFile, UsbSer, UsbSerFile, Tap, Snap,
+                 WaitUart };
 struct Event {
   uint64_t at_us = 0;   // press time
   uint64_t until_us = 0; // release time
   Key key = Key::Power;
   bool pressed = false;
   bool released = false;
+  bool matched = false;  // WAIT_UART marker seen during this boot
   std::string data;      // UART / UARTFILE payload, SNAP file
   uint16_t x = 0, y = 0; // TAP: panel-raw coordinates
 };
@@ -73,6 +77,7 @@ struct Event {
 std::vector<Event> g_events;
 bool g_active = false;
 size_t g_done = 0;
+uint64_t g_pause_us = 0;
 
 constexpr uint64_t kDefaultHoldMs = 200;
 constexpr uint64_t kDefaultGapMs = 400;
@@ -87,6 +92,7 @@ const char *key_name(Key k) {
   case Key::UsbSerFile: return "USBSERFILE";
   case Key::Tap: return "TAP";
   case Key::Snap: return "SNAP";
+  case Key::WaitUart: return "WAIT_UART";
   default: return "VOL-";
   }
 }
@@ -111,7 +117,17 @@ bool parse_key(const std::string &tok, Key *out) {
   if (s == "USBSERFILE") { *out = Key::UsbSerFile; return true; }
   if (s == "TAP" || s == "T") { *out = Key::Tap; return true; }
   if (s == "SNAP") { *out = Key::Snap; return true; }
+  if (s == "WAIT_UART") { *out = Key::WaitUart; return true; }
   return false;
+}
+
+bool decimal(const std::string &s, unsigned limit, uint16_t &out) {
+  if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
+    return false;
+  unsigned long n = strtoul(s.c_str(), nullptr, 10);
+  if (n > limit) return false;
+  out = (uint16_t)n;
+  return true;
 }
 
 // Expand the small escape set we accept in a literal UART payload.
@@ -197,6 +213,21 @@ bool parse_text(const std::string &text) {
       return false;
     }
 
+    if (ev.key == Key::WaitUart) {
+      uint16_t timeout;
+      if (tok.size() < 4 || !decimal(tok[2], 65535, timeout) || !timeout) {
+        fprintf(stderr, "[input-script] entry %d: expected WAIT_UART <1..65535 ms> <marker>\n", lineno);
+        return false;
+      }
+      ev.until_us = ev.at_us + timeout * 1000ULL;
+      size_t pos = raw.find(tok[2], raw.find(tok[1]) + tok[1].size()) + tok[2].size();
+      ev.data = raw.substr(raw.find_first_not_of(" \t", pos));
+      ev.data.erase(ev.data.find_last_not_of(" \t\r") + 1);
+      prev_release_us = ev.at_us;
+      g_events.push_back(ev);
+      continue;
+    }
+
     if (ev.key == Key::Uart || ev.key == Key::UartFile || ev.key == Key::UsbSer ||
         ev.key == Key::UsbSerFile || ev.key == Key::Snap) {
       // Everything after the keyword is the payload; keep interior spacing.
@@ -248,6 +279,7 @@ bool input_script_load(const char *spec) {
   if (!spec || !*spec) return false;
   g_events.clear();
   g_done = 0;
+  g_pause_us = 0;
 
   std::string text;
   if (FILE *f = fopen(spec, "rb")) {
@@ -275,14 +307,39 @@ bool input_script_load(const char *spec) {
 
 bool input_script_active() { return g_active; }
 
+// Check each newly appended character, so a marker survives log trimming
+// and a reboot cannot satisfy a wait with text from the previous boot.
+void input_script_uart_b(const EmuState &state) {
+  if (g_done >= g_events.size()) return;
+  Event &ev = g_events[g_done];
+  if (ev.key != Key::WaitUart || ev.matched ||
+      state.emu_usec < ev.at_us + g_pause_us || state.emu_usec > ev.until_us + g_pause_us)
+    return;
+  const auto &log = state.uart_tx_log[1];
+  size_t n = ev.data.size();
+  if (log.size() >= n && log.compare(log.size() - n, n, ev.data) == 0)
+    ev.matched = true;
+}
+
 void input_script_tick(EmuState &state) {
   if (!g_active || g_done >= g_events.size()) return;
 
-  uint64_t now = state.emu_usec;
   for (size_t i = g_done; i < g_events.size(); i++) {
+    // Deadlines use the script clock. Logs always use the guest clock.
+    uint64_t now = state.emu_usec - g_pause_us;
     Event &ev = g_events[i];
     // Events are ordered by press time; stop at the first future one.
     if (!ev.pressed && now < ev.at_us) break;
+
+    if (ev.key == Key::WaitUart) {
+      if (!ev.matched && now < ev.until_us) break;
+      g_pause_us += std::min(now, ev.until_us) - ev.at_us;
+      printf("[input-script] WAIT_UART %s @%llu us\n",
+             ev.matched ? "matched" : "timeout", (unsigned long long)state.emu_usec);
+      if (++g_done == g_events.size()) printf("[input-script] sequence complete\n");
+      fflush(stdout);
+      continue;
+    }
 
     // SNAP is one-shot too: hand the file name to the display thread.
     if (ev.key == Key::Snap) {
@@ -291,7 +348,7 @@ void input_script_tick(EmuState &state) {
       state.snap_request(ev.data);
       ev.pressed = ev.released = true;
       printf("[input-script] SNAP %s @%llu us (%zu/%zu)\n", ev.data.c_str(),
-             (unsigned long long)now, i + 1, g_events.size());
+             (unsigned long long)state.emu_usec, i + 1, g_events.size());
       fflush(stdout);
       if (i == g_done) {
         g_done++;
@@ -325,7 +382,7 @@ void input_script_tick(EmuState &state) {
           state.usb_serial_rx.push_back(ch);
         ev.pressed = ev.released = true;
         printf("[input-script] USB serial <- %zu byte(s) @%llu us (%zu/%zu)\n",
-               bytes.size(), (unsigned long long)now, i + 1, g_events.size());
+               bytes.size(), (unsigned long long)state.emu_usec, i + 1, g_events.size());
         fflush(stdout);
         if (i == g_done) {
           g_done++;
@@ -356,7 +413,7 @@ void input_script_tick(EmuState &state) {
           state.uart_rx_fifo[1].push_back(ch);
         ev.pressed = ev.released = true;
         printf("[input-script] UART_B <- %zu byte(s) @%llu us (%zu/%zu)\n",
-               bytes.size(), (unsigned long long)now, i + 1, g_events.size());
+               bytes.size(), (unsigned long long)state.emu_usec, i + 1, g_events.size());
         fflush(stdout);
         if (i == g_done) {
           g_done++;
@@ -374,7 +431,7 @@ void input_script_tick(EmuState &state) {
         state.touch_post(0x03, ev.x, ev.y);     // FTS4 ENTER
         ev.pressed = true;
         printf("[input-script] TAP down panel=(%u,%u) @%llu us (%zu/%zu)\n",
-               ev.x, ev.y, (unsigned long long)now, i + 1, g_events.size());
+               ev.x, ev.y, (unsigned long long)state.emu_usec, i + 1, g_events.size());
         fflush(stdout);
         break;
       }
@@ -399,7 +456,7 @@ void input_script_tick(EmuState &state) {
       btn->store(true);
       ev.pressed = true;
       printf("[input-script] %s down @%llu us (%zu/%zu)\n", key_name(ev.key),
-             (unsigned long long)now, i + 1, g_events.size());
+             (unsigned long long)state.emu_usec, i + 1, g_events.size());
       fflush(stdout);
       // Even if the release is already due - a FLOW_CTLR sleep can jump the
       // clock past it within one batch - the payload has to run with the
@@ -420,8 +477,9 @@ void input_script_tick(EmuState &state) {
 }
 
 void input_script_restart(EmuState &state) {
+  g_pause_us = 0;
   for (Event &ev : g_events)
-    ev.pressed = ev.released = false;
+    ev.pressed = ev.released = ev.matched = false;
   g_done = 0;
   state.btn_power = false;
   state.btn_vol_up = false;

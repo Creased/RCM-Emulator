@@ -7,7 +7,9 @@
 # and writes it. Without a host the gadget must see nothing on the cable.
 # Usage: tests/usb/run.sh [rcm_emu] [payload dir]
 EMU=${1:-./rcm_emu}
-DIR=${2:-tests/usb}
+PAYLOAD=${2:-tests/usb}
+. "$(dirname "$0")/../isolated.sh"
+DIR=$PAYLOAD
 fail=0
 
 run() {

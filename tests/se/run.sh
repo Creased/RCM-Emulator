@@ -4,6 +4,7 @@
 EMU=${1:-./rcm_emu}
 PAYLOAD=${2:-tests/se/payload.bin}
 LOG=${LOG:-tests/se/out.log}
+. "$(dirname "$0")/../isolated.sh"
 
 SDL_VIDEODRIVER=dummy RCM_EMU_NO_AUDIO=1 timeout 60 "$EMU" "$PAYLOAD" \
     > "$LOG" 2>&1

@@ -19,6 +19,11 @@
  *   6  window A mirrored top-bottom (V_DIRECTION, ADDR_V_OFFSET at the
  *      last line), with window D blended over it at K1 = 128
  *
+ * -DPORTABLE also starts the display head, loads each VIC configuration
+ * explicitly and checks tiled VIC output before any device reads it back.
+ * With -DCPU_TILED, scenarios 4 and 5 instead start with a CPU-written
+ * block-linear surface to isolate the DC and VIC readers respectively.
+ *
  * Every surface holds pat(x, y), which differs between neighbouring
  * pixels in both directions, so a wrong stride, turn, flip or offset shows
  * up almost everywhere.
@@ -26,6 +31,15 @@
 
 #ifndef SCENARIO
 #define SCENARIO 1
+#endif
+#ifndef PORTABLE
+#define PORTABLE 0
+#endif
+#ifndef CPU_TILED
+#define CPU_TILED 0
+#endif
+#if CPU_TILED && (!PORTABLE || (SCENARIO != 4 && SCENARIO != 5))
+#error CPU_TILED requires portable scenario 4 or 5
 #endif
 
 typedef unsigned int u32;
@@ -82,12 +96,12 @@ static u32 pat(u32 x, u32 y) {
            ((x ^ y) & 0xFFu);
 }
 
-static u32 patq(u32 x, u32 y) {
+static inline u32 patq(u32 x, u32 y) {
     return 0xFF000000u | ((x * 5u + y) & 0xFFu) << 16 | 0x4000u |
            ((y * 9u) & 0xFFu);
 }
 
-static void fill(u32 base, u32 w, u32 h, u32 (*f)(u32, u32)) {
+static inline void fill(u32 base, u32 w, u32 h, u32 (*f)(u32, u32)) {
     volatile u32 *p = (volatile u32 *)base;
     for (u32 y = 0; y < h; y++)
         for (u32 x = 0; x < w; x++)
@@ -105,8 +119,8 @@ static void cfg64(u32 off, u32 lo, u32 hi) {
  * the same size, with bdk's vic_set_surface() field layout. kind: 0 pitch,
  * 1 block linear; gob: log2 GOBs per block.
  */
-static void vic_compose(u32 src, u32 skind, u32 sgob, u32 dst, u32 okind,
-                        u32 ogob, u32 sw, u32 sh, u32 flip_x, u32 transpose) {
+static inline void vic_compose(u32 src, u32 skind, u32 sgob, u32 dst, u32 okind,
+                               u32 ogob, u32 sw, u32 sh, u32 flip_x, u32 transpose) {
     for (u32 i = 0; i < 0x610; i += 4)
         REG(CFG + i) = 0;
     /* OutputConfig: FlipX b48, Transpose b50; TargetRect R b16, B b48. */
@@ -125,7 +139,40 @@ static void vic_compose(u32 src, u32 skind, u32 sgob, u32 dst, u32 okind,
     VICP(0x14000) = CFG >> 8;  /* VIC_SC_PRAMBASE */
     VICP(0x14300) = src >> 8;  /* VIC_SC_SFC0_BASE_LUMA(0) */
     VICP(0x22000) = dst >> 8;  /* VIC_BL_TARGET_BASADR */
+    if (PORTABLE)
+        VICP(0x22800) = 0x1F05; /* Load the configuration before composing. */
     VICP(0x10000) = 1;         /* VIC_FC_COMPOSE */
+}
+
+/* Reference layout for these 32-bit surfaces. Each 16x128 pixel block
+ * consists of 16 stacked 64-byte x 8-line GOBs. Spell out the address bits
+ * here to keep both tests independent of the emulator's bl_offset(). */
+static u32 tiled_offset(u32 x, u32 y, u32 blocks_per_row) {
+    u32 block = (y >> 7) * blocks_per_row + (x >> 4);
+    return (block << 13) | ((y & 120) << 6) | ((x & 8) << 5) |
+           ((y & 6) << 5) | ((x & 4) << 3) | ((y & 1) << 4) | ((x & 3) << 2);
+}
+
+static inline void fill_tiled(void) {
+    for (u32 y = 0; y < 720; y++)
+        for (u32 x = 0; x < 1280; x++)
+            REG(SURF_B + tiled_offset(x, y, 1280 / 16)) = pat(x, y);
+}
+
+/* A VIC round trip can hide matching read and write errors. Check the
+ * intermediate surface directly, ignoring the unused X in X8R8G8B8. */
+static inline void check_tiled(u32 base, u32 rotated) {
+    for (u32 y = 0; y < 720; y++) {
+        for (u32 x = 0; x < 1280; x++) {
+            u32 off = rotated ? tiled_offset(y, 1279 - x, 720 / 16)
+                              : tiled_offset(x, y, 1280 / 16);
+            if ((REG(base + off) ^ pat(x, y)) & 0xFFFFFFu) {
+                puts_("display test: tiled output FAIL\n");
+                return;
+            }
+        }
+    }
+    puts_("display test: tiled output OK\n");
 }
 
 /* Program window w (0 = A .. 3 = D) and activate it. */
@@ -154,6 +201,10 @@ static void window(u32 w, u32 opts, u32 pos, u32 width, u32 height,
 
 __attribute__((section(".text.start"), noreturn))
 void _start(void) {
+    if (PORTABLE) {
+        DCR(0x409) = (1280u << 16) | 720u; /* DISP_ACTIVE */
+        DCR(0x032) = 1u << 5;              /* DISPLAY_COMMAND: continuous */
+    }
 #if SCENARIO == 1
     fill(SRC_P, 720, 1280, pat);
     window(0, 0, 0, 720, 1280, 720 * 4, KIND_PITCH, SRC_P, 0, 0, BYPASS, 0);
@@ -164,17 +215,25 @@ void _start(void) {
 #elif SCENARIO == 3
     fill(SRC_L, 1280, 720, pat);
     vic_compose(SRC_L, 0, 0, DST, 1, 4, 1280, 720, 1, 1);
+    if (PORTABLE)
+        check_tiled(DST, 1);
     window(0, 0, 0, 720, 1280, 720 * 4, KIND_BLOCK, DST, 0, 0, BYPASS, 0);
-#elif SCENARIO == 4
-    fill(SRC_L, 1280, 720, pat);
-    vic_compose(SRC_L, 0, 0, SURF_B, 1, 4, 1280, 720, 0, 0);
+#elif SCENARIO == 4 || SCENARIO == 5
+    if (CPU_TILED) {
+        fill_tiled();
+    } else {
+        fill(SRC_L, 1280, 720, pat);
+        vic_compose(SRC_L, 0, 0, SURF_B, 1, 4, 1280, 720, 0, 0);
+        if (PORTABLE)
+            check_tiled(SURF_B, 0);
+    }
+#if SCENARIO == 4
     window(0, SCAN_COLUMN | H_DIRECTION, 0, 720, 1280, 1280 * 4, KIND_BLOCK,
            SURF_B, 1280 * 4 - 1, 0, BYPASS, 0);
-#elif SCENARIO == 5
-    fill(SRC_L, 1280, 720, pat);
-    vic_compose(SRC_L, 0, 0, SURF_B, 1, 4, 1280, 720, 0, 0);
+#else
     vic_compose(SURF_B, 1, 4, DST, 0, 0, 1280, 720, 1, 1);
     window(0, 0, 0, 720, 1280, 720 * 4, KIND_PITCH, DST, 0, 0, BYPASS, 0);
+#endif
 #elif SCENARIO == 6
     fill(SRC_P, 720, 1280, pat);
     fill(SRC_Q, 200, 300, patq);

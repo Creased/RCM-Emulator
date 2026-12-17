@@ -1,10 +1,17 @@
 #!/bin/sh
 # Kernel-CPU regression test: CPU0 dropped to EL1 takes timer interrupts
-# through the GIC, a BRK into its own vector, and a PSCI call over SMC.
-# Usage: tests/kernelcpu/run.sh [rcm_emu] [payload]
+# through the GIC and a BRK into its own vector. The stock guest also
+# checks PSCI over SMC. The portable guest initializes the GIC at EL3.
+# Usage: tests/kernelcpu/run.sh [rcm_emu] [payload] [portable]
 EMU=${1:-./rcm_emu}
-PAYLOAD=${2:-tests/kernelcpu/payload.bin}
-LOG=${LOG:-tests/kernelcpu/out.log}
+case ${3:-} in
+    '')       suffix= ;;
+    portable) suffix=_portable ;;
+    *) echo "usage: $0 [rcm_emu] [payload] [portable]" >&2; exit 2 ;;
+esac
+PAYLOAD=${2:-tests/kernelcpu/payload$suffix.bin}
+LOG=${LOG:-tests/kernelcpu/out$suffix.log}
+. "$(dirname "$0")/../isolated.sh"
 
 SDL_VIDEODRIVER=dummy RCM_EMU_NO_AUDIO=1 timeout 120 "$EMU" "$PAYLOAD" --oem erista \
     > "$LOG" 2>&1
@@ -20,10 +27,14 @@ expect() {
     fi
 }
 
-echo "kernelcpu test (emulator exit $status):"
+echo "kernelcpu${3:+ $3} test (emulator exit $status):"
 expect 'magic=4B435055'     'CPU0 ran the whole test and wrote the mailbox'
 expect 'el=00000004'        'the shim dropped it to EL1'
-expect 'psci=00010000'      'PSCI_VERSION over SMC answers 1.0'
+if [ "${3:-}" = portable ]; then
+    expect 'group1=08000000' 'EL3 assigned PPI 27 to Group 1'
+else
+    expect 'psci=00010000'  'PSCI_VERSION over SMC answers 1.0'
+fi
 expect 'esr=F2000123'       'BRK is taken to the EL1 vector with its ESR'
 expect 'cntfrq=0124F800'    'the counter runs at 19.2 MHz'
 expect 'irqs=0000000A'      'ten virtual timer interrupts arrive through the GIC'
@@ -49,5 +60,5 @@ else
     echo "  FAIL  the emulator exited with status $status (124 = timed out)"
     fail=1
 fi
-[ $fail -eq 0 ] && echo "kernelcpu test: PASS" || echo "kernelcpu test: FAIL"
+[ $fail -eq 0 ] && echo "kernelcpu${3:+ $3} test: PASS" || echo "kernelcpu${3:+ $3} test: FAIL"
 exit $fail

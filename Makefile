@@ -102,8 +102,8 @@ $(OUTPUT): $(OBJS)
 # ---- Regression tests --------------------------------------------------------
 #
 # `make test` boots the emulator headless on small self-contained payloads and
-# checks what they report. Needs arm-none-eabi-gcc for the BPMP side (the
-# AArch64 side of the CCPLEX test is pre-assembled words in the source).
+# checks what they report. Needs arm-none-eabi-gcc for the BPMP side and
+# the AArch64 toolchain for kernelcpu (see tests/kernelcpu/build.sh).
 TEST_CC      = arm-none-eabi-gcc
 TEST_OBJCOPY = arm-none-eabi-objcopy
 TEST_CFLAGS  = -marm -march=armv4t -O2 -ffreestanding -nostdlib -fno-builtin \
@@ -113,8 +113,9 @@ tests/ccplex/payload.bin: tests/ccplex/payload.c tests/ccplex/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -T tests/ccplex/link.ld -o tests/ccplex/payload.elf $<
 	$(TEST_OBJCOPY) -O binary tests/ccplex/payload.elf $@
 
-tests/kernelcpu/payload.bin: tests/kernelcpu/payload.c tests/kernelcpu/cpu0.S tests/kernelcpu/link.ld
-	sh tests/kernelcpu/build.sh
+KERNEL_PAYLOADS = tests/kernelcpu/payload.bin tests/kernelcpu/payload_portable.bin
+$(KERNEL_PAYLOADS): tests/kernelcpu/build.sh tests/kernelcpu/payload.c tests/kernelcpu/cpu0.S tests/kernelcpu/link.ld
+	sh tests/kernelcpu/build.sh $(if $(findstring _portable,$@),portable)
 
 tests/se/payload.bin: tests/se/payload.c tests/se/vectors.h tests/se/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -T tests/se/link.ld -o tests/se/payload.elf $<
@@ -128,15 +129,20 @@ tests/usb/payload_%.bin: tests/usb/payload.c tests/usb/link.ld
 	$(TEST_OBJCOPY) -O binary tests/usb/payload_$*.elf $@
 
 DISPLAY_SCENARIOS = 1 2 3 4 5 6
-DISPLAY_PAYLOADS  = $(DISPLAY_SCENARIOS:%=tests/display/payload_%.bin)
+DISPLAY_CASES = $(DISPLAY_SCENARIOS) $(addprefix portable_,$(DISPLAY_SCENARIOS)) cpu_4 cpu_5
+DISPLAY_PAYLOADS = $(DISPLAY_CASES:%=tests/display/payload_%.bin)
 
+tests/display/payload_portable_%.bin: DISPLAY_FLAGS = -DPORTABLE
+tests/display/payload_cpu_%.bin: DISPLAY_FLAGS = -DPORTABLE -DCPU_TILED
 tests/display/payload_%.bin: tests/display/payload.c tests/display/link.ld
-	$(TEST_CC) $(TEST_CFLAGS) -DSCENARIO=$* -T tests/display/link.ld -o tests/display/payload_$*.elf $<
+	$(TEST_CC) $(TEST_CFLAGS) -DSCENARIO=$(lastword $(subst _, ,$*)) $(DISPLAY_FLAGS) \
+	    -T tests/display/link.ld -o tests/display/payload_$*.elf $<
 	$(TEST_OBJCOPY) -O binary tests/display/payload_$*.elf $@
 
-test: $(OUTPUT) tests/ccplex/payload.bin tests/kernelcpu/payload.bin tests/se/payload.bin $(USB_PAYLOADS) $(DISPLAY_PAYLOADS)
+test: $(OUTPUT) tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) $(DISPLAY_PAYLOADS)
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
+	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
 	sh tests/se/run.sh ./$(OUTPUT) tests/se/payload.bin
 	sh tests/usb/run.sh ./$(OUTPUT) tests/usb
 	sh tests/display/run.sh ./$(OUTPUT) tests/display
@@ -144,6 +150,7 @@ test: $(OUTPUT) tests/ccplex/payload.bin tests/kernelcpu/payload.bin tests/se/pa
 clean:
 	rm -f $(OUTPUT) $(OBJS) $(OBJS:.o=.d) \
 	      tests/ccplex/payload.elf tests/ccplex/payload.bin tests/ccplex/out.log tests/ccplex/out_fault_*.log \
+	      $(KERNEL_PAYLOADS) tests/kernelcpu/out.log tests/kernelcpu/out_portable.log \
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \
 	      tests/usb/payload_*.elf tests/usb/payload_*.bin tests/usb/out_*.log \
 	      tests/display/payload_*.elf tests/display/payload_*.bin \

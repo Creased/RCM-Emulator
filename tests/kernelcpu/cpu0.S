@@ -5,7 +5,8 @@
  * Entered at EL3, MMU off, at 0xA0000000. Drops to EL1h the way a boot
  * shim hands over to a kernel, then:
  *   [1] CurrentEL at EL1                  (expect 0x4)
- *   [2] PSCI_VERSION over SMC             (expect 0x00010000)
+ *   [2] PSCI_VERSION over SMC             (expect 0x00010000), or
+ *       portable PPI 27 Group 1 readback  (expect 0x08000000)
  *   [3] ESR_EL1 seen by the BRK handler   (expect 0xF2000123)
  *   [4] CNTFRQ_EL0                        (expect 19200000)
  *   [5] virtual timer interrupts taken    (expect 10)
@@ -23,6 +24,22 @@
         .text
         .global _start
 _start:
+#ifdef KCPU_PORTABLE
+        /* No EL3 firmware. Give the non-secure kernel its virtual timer
+         * interrupt and allow it to program the CPU priority mask. */
+        ldr     x4, =GICD
+        ldr     w5, [x4, #0x80]        /* GICD_IGROUPR0 */
+        orr     w5, w5, #(1 << 27)
+        str     w5, [x4, #0x80]
+        ldr     x6, =GICC
+        mov     w5, #0xFF
+        str     w5, [x6, #4]           /* GICC_PMR */
+        dsb     sy
+        ldr     w5, [x4, #0x80]
+        and     w5, w5, #(1 << 27)
+        ldr     x1, =MBOX
+        str     w5, [x1, #8]
+#endif
         mov     x0, #0x431             /* SCR_EL3: RW, RES1, NS */
         msr     scr_el3, x0
         mov     x0, #(1 << 31)         /* HCR_EL2.RW: EL1 is AArch64 */
@@ -46,9 +63,11 @@ el1:
         mrs     x2, currentel
         str     w2, [x1, #4]
 
+#ifndef KCPU_PORTABLE
         ldr     x0, =0x84000000        /* PSCI_VERSION */
         smc     #0
         str     w0, [x1, #8]
+#endif
 
         brk     #0x123                 /* the sync handler steps over it */
 

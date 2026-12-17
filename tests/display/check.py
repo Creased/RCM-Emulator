@@ -2,12 +2,16 @@
 """Compare the emulator's frame snapshot with what a display scenario drew.
 
 Usage: check.py <scenario> <last_fb.rgba> <last_fb.meta>
+       check.py <scenario> <qemu-screendump.ppm>
 
 last_fb.rgba is the host view, ARGB8888 little-endian, as last_fb.meta's
-"W H" gives it. The expected picture follows tests/display/payload.c.
+"W H" gives it. QMP screendump supplies RGB only, treated as opaque.
+Use the same scenario number for stock, portable and CPU-tiled variants.
 """
 import sys
 from array import array
+from pathlib import Path
+from struct import iter_unpack
 
 
 def pat(x, y):
@@ -44,12 +48,38 @@ def expected(scenario, w, h):
     raise SystemExit("unknown scenario %d" % scenario)
 
 
+def read_frame(path, meta=None):
+    if meta:
+        w, h = map(int, Path(meta).read_text().split())
+        frame = array("I")
+        frame.frombytes(Path(path).read_bytes())
+        if sys.byteorder == "big":
+            frame.byteswap()
+    else:
+        with open(path, "rb") as fh:
+            if fh.readline().strip() != b"P6":
+                raise ValueError("expected a QEMU P6 screendump")
+            w, h = map(int, fh.readline().split())
+            if fh.readline().strip() != b"255":
+                raise ValueError("expected 8-bit RGB")
+            rgb = fh.read()
+        if len(rgb) != w * h * 3:
+            raise ValueError("PPM byte count does not match dimensions")
+        frame = array("I", (0xFF000000 | r << 16 | g << 8 | b
+                            for r, g, b in iter_unpack("BBB", rgb)))
+    if len(frame) != w * h:
+        raise ValueError("frame size does not match dimensions")
+    return w, h, frame
+
+
 def main():
-    scenario = int(sys.argv[1])
-    w, h = map(int, open(sys.argv[3]).read().split())
-    frame = array("I")
-    with open(sys.argv[2], "rb") as fh:
-        frame.frombytes(fh.read())
+    if len(sys.argv) not in (3, 4):
+        raise SystemExit(__doc__)
+    try:
+        scenario = int(sys.argv[1])
+        w, h, frame = read_frame(*sys.argv[2:])
+    except (ValueError, OSError) as exc:
+        raise SystemExit("  FAIL  %s" % exc)
     (ew, eh), f = expected(scenario, w, h)
     if (w, h) != (ew, eh):
         print("  FAIL  scenario %d: view is %dx%d, expected %dx%d" % (scenario, w, h, ew, eh))

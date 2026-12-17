@@ -2,6 +2,7 @@
 #include "block_linear.h"
 #include "trace.h"
 #include "../emu_state.h"
+#include "../input_script.h"
 #include "../platform.h"
 #include "i2c3.h"
 #include "memory_map.h"
@@ -4998,8 +4999,10 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
   // this as scrolling text. Trim from the front if it grows past 64 KB so
   // ImGui rendering stays responsive.
   std::string &log = state->uart_tx_log[port];
-  if (b == '\n' || (b >= 0x20 && b < 0x7F))
+  if (b == '\n' || (b >= 0x20 && b < 0x7F)) {
     log.push_back((char)b);
+    if (port == 1) input_script_uart_b(*state);
+  }
   if (log.size() > 64 * 1024)
     log.erase(0, log.size() - 48 * 1024);
 

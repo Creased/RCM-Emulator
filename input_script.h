@@ -24,6 +24,9 @@ bool input_script_active();
 // emulator loop iteration; cheap no-op when no script is loaded.
 void input_script_tick(EmuState &state);
 
+// Notify a pending WAIT_UART of a new UART-B console character.
+void input_script_uart_b(const EmuState &state);
+
 // Soft reboot: the emulated clock starts again from 0, so every event is
 // re-armed and any button the script was holding is let go.
 void input_script_restart(EmuState &state);

@@ -4,21 +4,7 @@
  * A freestanding BPMP payload (ARM mode, loaded at 0x40010000 like any RCM
  * payload) that drives the emulator's CPU0 model through the same register
  * sequence as bdk's ccplex_boot_cpu0(), and reports what happened on UART-B.
- * tests/ccplex/run.sh checks the emulator's log for the expected lines.
- *
- *   1. Release CPU0 from reset with nothing powered. The core must NOT run,
- *      and the emulator must say which precondition is missing.
- *   2. Do the real bring-up - CPU rail (MAX77620 GPIO5 + MAX77621 VOUT on
- *      I2C5), CRAIL/C0NC/CE0 partitions, CPUG + MSELECT clocks, MSELECT out
- *      of reset, PLLX, RAM repair, SB_AA64_RESET_LOW - then release it. An
- *      AArch64 blob copied to DRAM records CurrentEL and a TIMERUS delta in
- *      a mailbox, writes a magic word last, and parks in WFE.
- *      Released first with its clock stopped (CLK_CPUG_CMPLX), it must
- *      stay still until the stop is cleared.
- *   3. Put CPU0 back into reset and power the console off.
- *
- * Built by `make test` with arm-none-eabi-gcc; no other toolchain needed, as
- * the AArch64 side is a handful of pre-assembled words.
+ * tests/kernelcpu/run.sh checks the mailbox fields defined in cpu0.S.
  */
 
 typedef unsigned int u32;
@@ -83,7 +69,8 @@ static void hold_cpu0(void) {
 }
 
 
-#include "cpu0_blob.h"
+/* Use the build directory's header even if an old one is beside this file. */
+#include <cpu0_blob.h>
 
 __attribute__((section(".text.start"), noreturn))
 void _start(void) {
@@ -117,8 +104,15 @@ void _start(void) {
     u32 start = REG(TIMERUS);
     while (mb[0] != KCPU_MAGIC && REG(TIMERUS) - start < 200000)
         udelay(100);
-    static const char *names[9] = { "magic", "el", "psci", "esr", "cntfrq",
-                                    "irqs", "ticks", "irqid", "wfis" };
+    static const char *names[9] = {
+        "magic", "el",
+#ifdef KCPU_PORTABLE
+        "group1",
+#else
+        "psci",
+#endif
+        "esr", "cntfrq", "irqs", "ticks", "irqid", "wfis"
+    };
     for (u32 i = 0; i < 9; i++) {
         puts_(names[i]);
         putc_('=');
