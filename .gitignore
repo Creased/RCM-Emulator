@@ -8,6 +8,7 @@ tests/dma/bus
 tests/gpu/memory
 tests/writes/pages
 tests/lp0/state
+tests/smp/gic
 tests/wifi/commands
 tests/wifi/transport
 tests/display/color

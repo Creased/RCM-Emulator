@@ -50,7 +50,7 @@
 #define CAR_CLK_CPUG_CMPLX     0x378
 #define CAR_CLK_CPUG_CMPLX_SET 0x460
 #define CAR_CLK_CPUG_CMPLX_CLR 0x464
-#define  CPU0_CLK_STP          (1u << 8)
+#define  CPU_CLK_STP(id)       (1u << (8 + (id)))
 // RST_CPUG_CMPLX (TRM 5.2.152, reset 0x2000feef). CPU0 runs once nCPUPORESET
 // (CPURESET0, bit 0), nCORERESET (CORERESET0, bit 16), nL2RESET (bit 24) and
 // the nonCPU region's reset (NONCPURESET, bit 29) are all released.
@@ -58,8 +58,8 @@
 // the CoreSight debug logic, which a core runs without; the DBGRESET/
 // WDRESET/DERESET bits in 15:4 are reserved on this SoC.
 #define  RST_CPUG_CMPLX_RESET  0x2000FEEFu
-#define  RST_CPU0_MASK         ((1u << 0) | (1u << 16) | (1u << 24))
-#define  RST_NONCPU            (1u << 29)
+#define  RST_CPU_MASK(id)      (0x10001u << (id))
+#define  RST_SHARED            ((1u << 24) | (1u << 29))
 
 // SB block, SYSREG + 0x200.
 #define SB_CSR                 0x00
@@ -67,8 +67,9 @@
 #define SB_AA64_RESET_HIGH     0x34
 #define  SB_AA64_RST_AARCH64_MODE_EN (1u << 0)
 
-// PMC partitions carrying CPU0.
+// PMC partitions carrying the cluster and its individual cores.
 #define POWER_RAIL_CRAIL       0
+#define POWER_RAIL_CE1         9
 #define POWER_RAIL_CE0         14
 #define POWER_RAIL_C0NC        15
 
@@ -78,8 +79,7 @@
 //
 // PLLX runs the A57s at ~1 GHz. Retiring one instruction per nanosecond is
 // the right order of magnitude, and it is ten times the rate the BPMP clock
-// model uses, which is the other thing that has to hold: CPU0 is the fast
-// core.
+// model uses.
 //
 // A bus access is not free. From the A57, a register read goes out through
 // MSELECT and the APC bridge onto a 100-odd MHz APB, and costs a few hundred
@@ -103,8 +103,8 @@ static constexpr uint64_t NS_PER_BUS_ACCESS = 250;
 //
 // ERET can. Its helper takes the current EL from PSTATE - which the register
 // write did update - reads SPSR_EL3/ELR, and rebuilds hflags for the target
-// EL. So the core starts on a one-instruction trampoline in a page only CPU0
-// can see, with PSTATE, SPSR_EL3 = EL3h/DAIF masked and ELR = the vector.
+// EL. A one-instruction trampoline runs in a private page with PSTATE =
+// EL3h/DAIF masked. SPSR_EL3 selects EL3h at reset or EL1h for PSCI.
 // The translator fetches the new PC's address from ELR at the EL it thinks
 // it is at (EL1), so ELR_EL1 carries it too. One ERET later the core is at
 // EL3h with interrupts masked and the MMU off: architectural reset state.
@@ -116,12 +116,13 @@ static constexpr uint32_t A64_ERET = 0xD69F03E0;
 static constexpr uint32_t A64_WFE = 0xD503205F;
 static constexpr uint32_t A64_WFI = 0xD503207F;
 static constexpr uint64_t PSTATE_EL3H_DAIF = 0x3CD;
+static constexpr uint64_t PSTATE_EL1H_DAIF = 0x3C5;
 
 namespace {
 
-enum class Cpu0 { Off, Running, Hung };
+enum class Power { Off, Running, Hung };
 
-struct Model {
+struct Cluster {
   uint32_t rst_cpug = RST_CPUG_CMPLX_RESET;
   uint32_t clk_cpug = 0;
   uint32_t clk_enb_v = 0;
@@ -130,11 +131,22 @@ struct Model {
   uint32_t sb_csr = 0;
   uint32_t sb_rst_lo = 0;
   uint32_t sb_rst_hi = 0;
+  const char *last_refusal = nullptr;
+  unsigned last_cpu = 0;
+};
 
-  Cpu0 cpu0 = Cpu0::Off;
+struct CodePage {
+  uint64_t base;
+  uint64_t version;
+  uint8_t bytes[4096];
+};
+struct XlatEntry { uint64_t va_page; uint64_t pa_page; uint32_t gen; };
+
+struct Core {
+  Power power = Power::Off;
   uc_engine *uc = nullptr;
   uint64_t pc = 0;
-  uint64_t ns = 0;         // CPU0's clock, emulated nanoseconds
+  uint64_t ns = 0;         // this core's clock, emulated nanoseconds
   uint64_t target_ns = 0;  // end of the slice being run
   uint64_t pending = 0;    // instructions in the block now executing
   uint64_t block_pc = 0;   // a synchronous fault can interrupt it partway
@@ -147,7 +159,6 @@ struct Model {
   uint64_t retired = 0;
   uint64_t bus_accesses = 0;
   uint32_t boots = 0;
-  const char *last_refusal = nullptr;
 
   // Generic timer (ARM ARM D11): the EL1 physical and virtual timers.
   uint64_t cntp_cval = 0, cntv_cval = 0, cntvoff = 0;
@@ -158,38 +169,34 @@ struct Model {
   bool irq_take = false;
   uint64_t irqs_taken = 0, syncs_taken = 0, smcs = 0;
   uint32_t xlat_gen = 1;     // bumped when TTBR/TCR/SCTLR change
+  XlatEntry xlat_cache[1024]{};
+  std::vector<std::unique_ptr<CodePage>> code_pages;
+  uint64_t last_code_page = ~0ULL;
 };
 
-Model m;
+// Serial scheduling keeps MMIO dispatch and the GIC on the same core.
+// Starting a second engine only prepares it, never recurses into execution.
+Cluster cluster;
+Core cores[GIC_NR_CPUS];
+unsigned current_cpu = 0;
 EmuState *g_state = nullptr;
 
-// Pages CPU0 has executed code from, with the bytes it translated; see
-// drop_stale_code().
-struct CodePage {
-  uint64_t base;
-  uint64_t version;
-  uint8_t bytes[4096];
-};
-std::vector<std::unique_ptr<CodePage>> code_pages;
-uint64_t last_code_page = ~0ULL;
-uc_hook h_block, h_unmapped, h_intr, h_mrs, h_msr;
-
-bool held() { return (m.rst_cpug & (RST_CPU0_MASK | RST_NONCPU)) != 0; }
+bool held() { return (cluster.rst_cpug & (RST_CPU_MASK(0) | RST_SHARED)) != 0; }
 
 // ---- Generic timer -------------------------------------------------------
 //
 // The A57s' system counter runs from the 19.2 MHz TSC on the Tegra X1 (the
-// device tree's arch timer node says 19200000), so the count is CPU0's own
+// device tree's arch timer node says 19200000), so the count is the core's
 // clock in those units: deterministic, like everything else here. Every
 // access to the timer registers is answered from this model; QEMU's own
 // timers never see one.
 static constexpr uint64_t CNT_HZ = 19200000;
 
-uint64_t cnt_now() { return m.ns * 12 / 625; }          // ns * 19.2e6 / 1e9
+uint64_t cnt_now() { return cores[current_cpu].ns * 12 / 625; }
 
 // TMR10..13 (see ccplex.h): PTV bit 31 EN, bit 30 PER, 28:0 the count of
 // microseconds in the n+1 scheme (TRM 8.7.1); PCR bit 30 clears the
-// interrupt. Kept with CPU0 because only its clock times them.
+// interrupt. These are shared devices, unlike the generic timers.
 struct CpuTmr { uint32_t ptv = 0; uint64_t armed_ns = 0; bool pending = false; };
 CpuTmr cpu_tmr[4];
 
@@ -198,14 +205,14 @@ uint64_t tmr_deadline(const CpuTmr &t) {
 }
 
 void cpu_tmrs_update() {
+  Core &m = cores[current_cpu];
   for (int i = 0; i < 4; i++) {
     CpuTmr &t = cpu_tmr[i];
     if ((t.ptv & (1u << 31)) && m.ns >= tmr_deadline(t)) {
       t.pending = true;
       if (t.ptv & (1u << 30)) {
         uint64_t per = ((uint64_t)(t.ptv & 0x1FFFFFFF) + 1) * 1000;
-        while (tmr_deadline(t) <= m.ns)
-          t.armed_ns += per;
+        t.armed_ns += ((m.ns - t.armed_ns) / per) * per;
       } else {
         t.ptv &= ~(1u << 31);
       }
@@ -218,6 +225,7 @@ uint64_t ns_of_cnt(uint64_t c) {
 }
 
 void timers_update() {
+  Core &m = cores[current_cpu];
   cpu_tmrs_update();
   uint64_t p = cnt_now(), v = p - m.cntvoff;
   bool pt = (m.cntp_ctl & 1) && p >= m.cntp_cval;
@@ -226,8 +234,9 @@ void timers_update() {
   gic_set_ppi(GIC_PPI_VTIMER, vt && !(m.cntv_ctl & 2));
 }
 
-// When the next unmasked timer fires, on CPU0's clock; UINT64_MAX for never.
+// When the next unmasked timer fires on this core's clock, or UINT64_MAX.
 uint64_t next_timer_ns() {
+  Core &m = cores[current_cpu];
   uint64_t t = UINT64_MAX;
   for (const CpuTmr &c : cpu_tmr)
     if (c.ptv & (1u << 31))
@@ -332,12 +341,10 @@ bool walk_va(uc_engine *uc, uint64_t va, uint64_t *pa, AbortCheck *check = nullp
   return false;
 }
 
-struct XlatEntry { uint64_t va_page; uint64_t pa_page; uint32_t gen; };
-XlatEntry xlat_cache[1024];
-
 bool va_to_pa(uc_engine *uc, uint64_t va, uint64_t *pa) {
+  Core &m = cores[current_cpu];
   uint64_t page = va >> 12;
-  XlatEntry &e = xlat_cache[page & 1023];
+  XlatEntry &e = m.xlat_cache[page & 1023];
   if (e.gen == m.xlat_gen && e.va_page == page) {
     *pa = (e.pa_page << 12) | (va & 0xFFF);
     return true;
@@ -376,9 +383,10 @@ bool take_exception(uc_engine *uc, uint64_t ret_pc, ExcKind kind,
   uc_reg_read(uc, UC_ARM64_REG_PSTATE, &ps);
   unsigned el = (ps >> 2) & 3;
   if (el != 1 || !(ps & 1)) {
-    printf("[ccplex] CPU0 exception (kind %d, ESR 0x%08X) at PC=0x%llX from "
-           "EL%u%c: only EL1h->EL1 entry is modelled, CPU0 halted\n", kind,
-           esr, (unsigned long long)ret_pc, el, (ps & 1) ? 'h' : 't');
+    printf("[ccplex] CPU%u exception (kind %d, ESR 0x%08X) at PC=0x%llX from "
+           "EL%u%c: only EL1h->EL1 entry is modelled, CPU%u halted\n",
+           current_cpu, kind, esr, (unsigned long long)ret_pc, el,
+           (ps & 1) ? 'h' : 't', current_cpu);
     fflush(stdout);
     return false;
   }
@@ -398,20 +406,20 @@ bool take_exception(uc_engine *uc, uint64_t ret_pc, ExcKind kind,
 }
 
 uint64_t entry_vector() {
-  return ((uint64_t)m.sb_rst_hi << 32) | (m.sb_rst_lo & ~1u);
+  return ((uint64_t)cluster.sb_rst_hi << 32) | (cluster.sb_rst_lo & ~1u);
 }
 
 bool entry_mapped(uint64_t a) {
-  return (a >= DRAM_BASE && a + 4 <= DRAM_BASE + DRAM_WINDOW_SIZE) ||
-         (a >= IRAM_BASE && a + 4 <= IRAM_BASE + IRAM_SIZE);
+  return !(a & 3) && ((a >= DRAM_BASE && a < DRAM_BASE + DRAM_WINDOW_SIZE) ||
+                      (a >= IRAM_BASE && a < IRAM_BASE + IRAM_SIZE));
 }
 
 const uint8_t *host_ptr(uint64_t a, uint32_t len) {
   // Valid for the identity map CPU0 runs with before (MMU off) and after
   // (the stub's 1 GiB identity blocks) enabling the MMU.
-  if (a >= DRAM_BASE && a + len <= DRAM_BASE + DRAM_WINDOW_SIZE)
+  if (a >= DRAM_BASE && a <= DRAM_BASE + DRAM_WINDOW_SIZE - len)
     return g_state->dram_low_ptr + (a - DRAM_BASE);
-  if (a >= IRAM_BASE && a + len <= IRAM_BASE + IRAM_SIZE)
+  if (a >= IRAM_BASE && a <= IRAM_BASE + IRAM_SIZE - len)
     return g_state->iram_ptr + (a - IRAM_BASE);
   return nullptr;
 }
@@ -436,22 +444,22 @@ const char *boot_blocked(EmuState *state) {
   if (!pmc_partition_on(POWER_RAIL_CRAIL)) return "CRAIL partition powergated";
   if (!pmc_partition_on(POWER_RAIL_C0NC))  return "C0NC partition powergated";
   if (!pmc_partition_on(POWER_RAIL_CE0))   return "CE0 partition powergated";
-  if (!(m.clk_enb_v & (1u << CLK_V_CPUG))) return "CPUG clock disabled (CLK_ENB_V bit 0)";
-  uint32_t src = CCLK_RUN_SRC(m.cclk_burst);
+  if (!(cluster.clk_enb_v & (1u << CLK_V_CPUG))) return "CPUG clock disabled (CLK_ENB_V bit 0)";
+  uint32_t src = CCLK_RUN_SRC(cluster.cclk_burst);
   if ((src == CCLK_SRC_PLLX_OUT0_LJ || src == CCLK_SRC_PLLX_OUT0) &&
-      !(m.pllx_base & PLL_BASE_ENABLE))
+      !(cluster.pllx_base & PLL_BASE_ENABLE))
     return "CCLK runs from PLLX but PLLX is disabled";
-  if (!(m.clk_enb_v & (1u << CLK_V_MSELECT))) return "MSELECT clock disabled";
+  if (!(cluster.clk_enb_v & (1u << CLK_V_MSELECT))) return "MSELECT clock disabled";
   if (!pcie_mselect_up())                     return "MSELECT still in reset";
-  if (!(m.sb_rst_lo & SB_AA64_RST_AARCH64_MODE_EN))
+  if (!(cluster.sb_rst_lo & SB_AA64_RST_AARCH64_MODE_EN))
     return "SB_AA64_RESET_LOW has no AArch64 vector (AArch32 CPU boot is not modelled)";
   if (!entry_mapped(entry_vector())) return "reset vector outside IRAM/DRAM";
   return nullptr;
 }
 
-void destroy_engine() {
-  code_pages.clear();
-  last_code_page = ~0ULL;
+void destroy_engine(Core &m) {
+  m.code_pages.clear();
+  m.last_code_page = ~0ULL;
   if (!m.uc)
     return;
   mmio_unmap_bus(m.uc);
@@ -459,8 +467,9 @@ void destroy_engine() {
   m.uc = nullptr;
 }
 
-void stop_cpu0(const char *why) {
-  if (m.cpu0 == Cpu0::Off)
+void stop_core(unsigned id, const char *why) {
+  Core &m = cores[id];
+  if (m.power == Power::Off)
     return;
   if (m.in_run) {
     // The core is the one executing: it just wrote the register that stops
@@ -470,46 +479,56 @@ void stop_cpu0(const char *why) {
     uc_emu_stop(m.uc);
     return;
   }
-  printf("[ccplex] CPU0 stopped (%s) after %llu instructions, %llu bus "
-         "accesses\n", why, (unsigned long long)m.retired,
+  printf("[ccplex] CPU%u stopped (%s) after %llu instructions, %llu bus "
+         "accesses\n", id, why, (unsigned long long)m.retired,
          (unsigned long long)m.bus_accesses);
   fflush(stdout);
-  destroy_engine();
-  m.cpu0 = Cpu0::Off;
+  destroy_engine(m);
+  m.power = Power::Off;
+  gic_reset_cpu(id);
 }
 
-// ---- CPU0 engine hooks ---------------------------------------------------
+void stop_cluster(const char *why) {
+  for (unsigned i = 0; i < GIC_NR_CPUS; ++i)
+    stop_core(i, why);
+}
 
-// ---- Code the BPMP rewrites under CPU0 ----------------------------------
+// ---- Code rewritten by another engine ------------------------------------
 //
-// Stores the BPMP makes into shared DRAM/IRAM go through its own engine, so
+// Stores to shared DRAM/IRAM by the BPMP or a sibling use another engine, so
 // this engine's translation cache never hears of them: a stub loaded for a
 // new job at the address of the last one would run the old one's code. A
 // full flush before every slice cures that but costs tens of milliseconds a
 // time (it walks the page descriptors of the whole 44-bit space), so instead
-// the pages CPU0 has executed from are remembered with a copy of their
+// the pages each core has executed from are remembered with a copy of their
 // bytes, and before each slice any that changed have just their own
 // translations dropped.
 void note_code_page(uint64_t address) {
-  uint64_t base = address & ~0xFFFULL;
-  if (base == last_code_page)
+  Core &m = cores[current_cpu];
+  if (m.code_pages.size() >= 256)
     return;
-  last_code_page = base;
-  for (auto &p : code_pages)
+  uint64_t base;
+  if (!va_to_pa(m.uc, address & ~0xFFFULL, &base))
+    return;
+  if (base == m.last_code_page)
+    return;
+  m.last_code_page = base;
+  for (auto &p : m.code_pages)
     if (p->base == base)
       return;
   const uint8_t *src = host_ptr(base, 4096);
-  if (!src || code_pages.size() >= 256)
+  if (!src)
     return;
   auto p = std::make_unique<CodePage>();
   p->base = base;
   p->version = g_state->writes.generation(src, 4096);
   memcpy(p->bytes, src, 4096);
-  code_pages.push_back(std::move(p));
+  m.code_pages.push_back(std::move(p));
 }
 
 void drop_stale_code() {
-  for (auto &p : code_pages) {
+  Core &m = cores[current_cpu];
+  for (auto &p : m.code_pages) {
     const uint8_t *now = host_ptr(p->base, 4096);
     if (!now)
       continue;
@@ -525,17 +544,19 @@ void drop_stale_code() {
 }
 
 void commit_pending() {
+  Core &m = cores[current_cpu];
   m.ns += m.pending * NS_PER_INSN;
   m.retired += m.pending;
   m.pending = 0;
 }
 
 // Once per translated block, before it runs. Accounts the previous block
-// (which has now fully executed), ends the slice when CPU0's clock reaches
+// (which has now fully executed), ends the slice when this core's clock reaches
 // its target, and parks the core after a WFE/WFI. Stopping here means the
 // block is NOT executed - Unicorn leaves PC on its first instruction - so
 // the next slice picks it up again.
 void hook_block(uc_engine *uc, uint64_t address, uint32_t size, void *) {
+  Core &m = cores[current_cpu];
   commit_pending();
   if (m.wfe_next) {
     // The block that just ran ended in WFE/WFI: the core sleeps until
@@ -558,7 +579,8 @@ void hook_block(uc_engine *uc, uint64_t address, uint32_t size, void *) {
   g_state->emu_usec = m.ns / 1000;
   if (g_state->emu_usec >= g_state->display_deadline_us)
     display_tick(g_state);
-  if (m.ns >= m.target_ns || m.kill_pending) {
+  if (m.ns >= m.target_ns || m.kill_pending ||
+      (cluster.clk_cpug & CPU_CLK_STP(current_cpu))) {
     uc_emu_stop(uc);
     return;
   }
@@ -592,6 +614,13 @@ bool is(const uc_arm64_cp_reg *r, uint32_t op0, uint32_t op1, uint32_t crn,
 
 uint32_t hook_mrs(uc_engine *uc, uc_arm64_reg reg, const uc_arm64_cp_reg *r,
                   void *) {
+  Core &m = cores[current_cpu];
+  if (is(r, 3, 0, 0, 0, 5)) { // MPIDR_EL1: one cluster, Aff0 = core index
+    uint64_t mpidr = 0x80000000u | current_cpu;
+    if (reg != UC_ARM64_REG_XZR)
+      uc_reg_write(uc, reg, &mpidr);
+    return 1;
+  }
   if (r->op0 != 3 || r->crn != 14)
     return 0;
   uint64_t p = cnt_now(), v = p - m.cntvoff, out;
@@ -615,6 +644,7 @@ uint32_t hook_mrs(uc_engine *uc, uc_arm64_reg reg, const uc_arm64_cp_reg *r,
 
 uint32_t hook_msr(uc_engine *uc, uc_arm64_reg reg, const uc_arm64_cp_reg *r,
                   void *) {
+  Core &m = cores[current_cpu];
   (void)reg;
   (void)uc;
   if (r->op0 == 3 && r->op1 == 0 && ((r->crn == 2 && r->crm == 0 && r->op2 <= 2) ||
@@ -642,13 +672,54 @@ uint32_t hook_msr(uc_engine *uc, uc_arm64_reg reg, const uc_arm64_cp_reg *r,
 
 // ---- PSCI (ARM DEN 0022), answered on SMC -------------------------------------
 //
-// On a Switch the secure monitor (ATF) answers these; here the emulator is
-// the monitor. One core is modelled, so CPU_ON is refused.
+// The secure monitor prepares a new non-secure EL1 context. The target
+// becomes ON synchronously and executes on its next scheduler turn.
+bool start_core(EmuState *state, unsigned id, uint64_t entry,
+                bool psci, uint64_t context);
+
+// Mirror the monitor's per-core power transition in PMC_PWRGATE_STATUS.
+// The usual PMC callback stops the core when the partition turns off.
+void psci_power(unsigned id, bool on) {
+  unsigned part = id ? POWER_RAIL_CE1 + id - 1 : POWER_RAIL_CE0;
+  if (pmc_partition_on(part) != on)
+    pmc_write(g_state, PMC_BASE + 0x30, (1u << 8) | part);
+}
+
+int cpu_on(uint64_t target, uint64_t entry, uint64_t context) {
+  if (target >= GIC_NR_CPUS)
+    return -2; // INVALID_PARAMETERS
+  if (cores[target].power != Power::Off)
+    return -4; // ALREADY_ON
+  if (!entry_mapped(entry))
+    return -9; // INVALID_ADDRESS
+  if (!start_core(g_state, unsigned(target), entry, true, context))
+    return -6; // INTERNAL_FAILURE
+  cluster.rst_cpug &= ~RST_CPU_MASK(target);
+  cluster.clk_cpug &= ~CPU_CLK_STP(target);
+  psci_power(unsigned(target), true);
+  return 0;
+}
+
+int affinity_info(uint64_t target, uint64_t level) {
+  if (level > 3 || target >= GIC_NR_CPUS)
+    return -2;
+  // The only higher-level affinity domain contains the calling core.
+  return level == 0 && cores[target].power == Power::Off ? 1 : 0;
+}
+
 void psci_call(uc_engine *uc) {
-  uint64_t x0 = 0, x1 = 0, ret;
+  Core &m = cores[current_cpu];
+  uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, ret;
   uc_reg_read(uc, UC_ARM64_REG_X0, &x0);
   uc_reg_read(uc, UC_ARM64_REG_X1, &x1);
+  uc_reg_read(uc, UC_ARM64_REG_X2, &x2);
+  uc_reg_read(uc, UC_ARM64_REG_X3, &x3);
   uint32_t fid = (uint32_t)x0;
+  if (!(fid & (1u << 30))) { // SMC32 arguments use W1..W3
+    x1 = uint32_t(x1);
+    x2 = uint32_t(x2);
+    x3 = uint32_t(x3);
+  }
   m.smcs++;
   switch (fid) {
   case 0x84000000: ret = 0x00010000; break;                   // PSCI_VERSION 1.0
@@ -661,24 +732,25 @@ void psci_call(uc_engine *uc) {
            q == 0x84000008 || q == 0x84000009 || q == 0x8400000A) ? 0 : (uint64_t)-1;
     break;
   }
-  case 0x84000001: case 0xC4000001: ret = 0; break;          // CPU_SUSPEND: a WFI
-  case 0x84000003: case 0xC4000003: ret = (uint64_t)-3; break; // CPU_ON: DENIED
-  case 0x84000004: case 0xC4000004: ret = (x1 & 0xFF) == 0 ? 0 : 1; break; // AFFINITY_INFO
-  case 0x84000002:                                            // CPU_OFF
-    printf("[ccplex] PSCI CPU_OFF from CPU0\n");
-    m.kill_pending = true;
-    m.kill_reason = "PSCI CPU_OFF";
-    uc_emu_stop(uc);
+  case 0x84000001: case 0xC4000001:                          // CPU_SUSPEND: a WFI
+    m.wfe_next = true;
     ret = 0;
     break;
+  case 0x84000003: case 0xC4000003: ret = cpu_on(x1, x2, x3); break;
+  case 0x84000004: case 0xC4000004: ret = affinity_info(x1, x2); break;
+  case 0x84000002:                                            // CPU_OFF
+    cluster.rst_cpug |= RST_CPU_MASK(current_cpu);
+    psci_power(current_cpu, false);
+    if (m.kill_pending)
+      m.kill_reason = "PSCI CPU_OFF";
+    else
+      stop_core(current_cpu, "PSCI CPU_OFF");
+    return;
   case 0x84000008:                                            // SYSTEM_OFF
   case 0x84000009:                                            // SYSTEM_RESET
-    printf("[ccplex] PSCI %s from CPU0\n", fid == 0x84000008 ? "SYSTEM_OFF" : "SYSTEM_RESET");
-    m.kill_pending = true;
-    m.kill_reason = fid == 0x84000008 ? "PSCI SYSTEM_OFF" : "PSCI SYSTEM_RESET";
-    uc_emu_stop(uc);
-    ret = 0;
-    break;
+    cluster.rst_cpug |= RST_SHARED;
+    stop_cluster(fid == 0x84000008 ? "PSCI SYSTEM_OFF" : "PSCI SYSTEM_RESET");
+    return;
   default: {
     static uint32_t seen[32];
     static int nseen;
@@ -714,8 +786,8 @@ bool hook_unmapped(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
     uint64_t page = address & ~0xFFFULL;
     if (std::find(told.begin(), told.end(), page) == told.end() && told.size() < 512) {
       told.push_back(page);
-      printf("[ccplex] CPU0 first access to unmodelled page 0x%08llX (PC=0x%llX)\n",
-             (unsigned long long)page, (unsigned long long)pc);
+      printf("[ccplex] CPU%u first access to unmodelled page 0x%08llX (PC=0x%llX)\n",
+             current_cpu, (unsigned long long)page, (unsigned long long)pc);
       fflush(stdout);
     }
     return mmio_map_page(uc, g_state, page);
@@ -727,9 +799,9 @@ bool hook_unmapped(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
   // completes and the core waits on it for ever. Return false: the run ends
   // and the core is marked wedged, which is what the BPMP's watchdog on the
   // mailbox heartbeat is there to notice.
-  printf("[ccplex] CPU0 %s of unmapped 0x%llX at PC=0x%llX: nothing answers, "
-         "CPU0 wedged\n", kind, (unsigned long long)address,
-         (unsigned long long)pc);
+  printf("[ccplex] CPU%u %s of unmapped 0x%llX at PC=0x%llX: nothing answers, "
+         "CPU%u wedged\n", current_cpu, kind, (unsigned long long)address,
+         (unsigned long long)pc, current_cpu);
 #ifdef CCPLEX_CPU_MMU
   // UC_TLB_CPU has already translated the address. Walking that physical
   // address as a VA could report a spurious guest translation failure.
@@ -755,6 +827,7 @@ bool hook_unmapped(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
 // ESR and FAR still holding their previous values. Leave all writeback and
 // address translation on retry to Unicorn.
 bool data_abort(uc_engine *uc, uint64_t pc) {
+  Core &m = cores[current_cpu];
   uint64_t ps = 0;
   uc_reg_read(uc, UC_ARM64_REG_PSTATE, &ps);
   if ((ps & 31) != 5)
@@ -820,6 +893,7 @@ bool data_abort(uc_engine *uc, uint64_t pc) {
 #endif
 
 void hook_intr(uc_engine *uc, uint32_t intno, void *) {
+  Core &m = cores[current_cpu];
   // Unicorn does not deliver guest exceptions (see the reset-entry note).
   // SMC is answered here (PSCI). BRK, undefined instructions and verified
   // data aborts enter EL1's vectors. Unknown exceptions stop the core.
@@ -850,30 +924,31 @@ void hook_intr(uc_engine *uc, uint32_t intno, void *) {
   if (intno == 1) {                             // EXCP_UDEF
     m.syncs_taken++;
     if (read_insn(uc, pc, &insn))
-      printf("[ccplex] CPU0 undefined instruction 0x%08X at PC=0x%llX, taken to EL1\n",
-             insn, (unsigned long long)pc);
+      printf("[ccplex] CPU%u undefined instruction 0x%08X at PC=0x%llX, taken to EL1\n",
+             current_cpu, insn, (unsigned long long)pc);
     if (take_exception(uc, pc, EXC_SYNC, (1u << 25), 0))
       return;
   }
   static const char *names[] = {"?", "UDEF", "SWI", "PREFETCH_ABORT",
                                 "DATA_ABORT", "IRQ", "FIQ", "BKPT", "EXIT",
                                 "KERNEL_TRAP", "HVC", "HYP_TRAP", "SMC"};
-  printf("[ccplex] CPU0 took exception %u (%s) near PC=0x%llX; exception "
-         "entry is not modelled, CPU0 halted\n", intno,
+  printf("[ccplex] CPU%u took exception %u (%s) near PC=0x%llX; exception "
+         "entry is not modelled, CPU%u halted\n", current_cpu, intno,
          intno < sizeof(names) / sizeof(names[0]) ? names[intno] : "?",
-         (unsigned long long)pc);
+         (unsigned long long)pc, current_cpu);
   fflush(stdout);
   m.kill_pending = false;
-  m.cpu0 = Cpu0::Hung;
+  m.power = Power::Hung;
   uc_emu_stop(uc);
 }
 
-bool start_cpu0(EmuState *state) {
-  uint64_t entry = entry_vector();
+bool start_core(EmuState *state, unsigned id, uint64_t entry,
+                bool psci, uint64_t context) {
+  Core &m = cores[id];
   uc_engine *uc = nullptr;
   uc_err err = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc);
   if (err != UC_ERR_OK) {
-    printf("[ccplex] cannot create the CPU0 engine: %s\n", uc_strerror(err));
+    printf("[ccplex] cannot create the CPU%u engine: %s\n", id, uc_strerror(err));
     return false;
   }
   uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_A57);
@@ -895,7 +970,7 @@ bool start_cpu0(EmuState *state) {
   if (err == UC_ERR_OK)
     err = uc_mem_map(uc, RESET_TRAMPOLINE, 0x1000, UC_PROT_READ | UC_PROT_EXEC);
   if (err != UC_ERR_OK) {
-    printf("[ccplex] cannot map CPU0 memory: %s\n", uc_strerror(err));
+    printf("[ccplex] cannot map CPU%u memory: %s\n", id, uc_strerror(err));
     uc_close(uc);
     return false;
   }
@@ -904,17 +979,22 @@ bool start_cpu0(EmuState *state) {
   state->writes.physical(RESET_TRAMPOLINE, sizeof(A64_ERET));
   track_cpu_stores(uc, state->writes);
 
+  // Enter through the private ERET trampoline in both cases. CPU_ON gets
+  // a fresh non-secure AArch64 context, equivalent to a firmware handoff.
   uint64_t v = PSTATE_EL3H_DAIF;
   uc_reg_write(uc, UC_ARM64_REG_PSTATE, &v);
-  uc_arm64_cp_reg spsr_el3 = {4, 0, 3, 6, 0, PSTATE_EL3H_DAIF}; // crn crm op0 op1 op2
-  uc_arm64_cp_reg elr_el3  = {4, 0, 3, 6, 1, entry};
-  uc_arm64_cp_reg scr_el3  = {1, 1, 3, 6, 0, 0};  // reset: secure, nothing routed
-  uc_reg_write(uc, UC_ARM64_REG_CP_REG, &spsr_el3);
-  uc_reg_write(uc, UC_ARM64_REG_CP_REG, &elr_el3);
-  uc_reg_write(uc, UC_ARM64_REG_CP_REG, &scr_el3);
-  v = entry;
-  uc_reg_write(uc, UC_ARM64_REG_ELR_EL1, &v);
+  cp_write(uc, 3, 6, 4, 0, 0, psci ? PSTATE_EL1H_DAIF : PSTATE_EL3H_DAIF);
+  cp_write(uc, 3, 6, 4, 0, 1, entry);                   // ELR_EL3
+  cp_write(uc, 3, 6, 1, 1, 0, psci ? 0x431 : 0);        // SCR_EL3.RW, NS
+  uc_reg_write(uc, UC_ARM64_REG_ELR_EL1, &entry);
+  if (psci) {
+    cp_write(uc, 3, 4, 1, 1, 0, 1u << 31);             // HCR_EL2.RW
+    cp_write(uc, 3, 0, 1, 0, 0, 0x30C50830);           // SCTLR_EL1, MMU off
+    uc_reg_write(uc, UC_ARM64_REG_X0, &context);
+    gic_reset_cpu(id);
+  }
 
+  uc_hook h_block, h_unmapped, h_intr, h_mrs, h_msr;
   uc_hook_add(uc, &h_block, UC_HOOK_BLOCK, (void *)hook_block, nullptr, 1, 0);
   uc_hook_add(uc, &h_unmapped, UC_HOOK_MEM_UNMAPPED, (void *)hook_unmapped,
               nullptr, 1, 0);
@@ -924,27 +1004,21 @@ bool start_cpu0(EmuState *state) {
   if (!getenv("RCM_EMU_NO_MSR_HOOK"))
     uc_hook_add(uc, &h_msr, UC_HOOK_INSN, (void *)hook_msr, nullptr, 1, 0,
                 UC_ARM64_INS_MSR);
-  m.cntp_cval = m.cntv_cval = m.cntvoff = 0;
-  m.cntp_ctl = m.cntv_ctl = m.cntkctl = m.cnthctl = 0;
-  m.irq_take = false;
-  m.xlat_gen++;
-
+  unsigned boots = m.boots;
+  m = Core{};
+  m.boots = boots + 1;
+  m.cnthctl = psci ? 3 : 0;
   m.uc = uc;
   m.pc = RESET_TRAMPOLINE;
-  m.ns = state->emu_usec * 1000;   // released at the BPMP's current time
-  m.pending = 0;
-  m.wfe_next = false;
-  m.kill_pending = false;
-  m.retired = 0;
-  m.bus_accesses = 0;
-  m.cpu0 = Cpu0::Running;
-  m.boots++;
+  m.ns = psci ? cores[current_cpu].ns + cores[current_cpu].pending * NS_PER_INSN
+              : state->emu_usec * 1000;
+  m.power = Power::Running;
   // Released from a BPMP register write: end the BPMP's batch at the next
   // block so CPU0's first slice starts now, not up to a batch (~10 ms) later.
   if (g_bus_master == BUS_BPMP)
     bpmp_yield();
-  printf("[ccplex] CPU0 released: AArch64 EL3, MMU off, entry 0x%08llX "
-         "(boot #%u)\n", (unsigned long long)entry, m.boots);
+  printf("[ccplex] CPU%u released: AArch64 EL%u, MMU off, entry 0x%08llX "
+         "(boot #%u)\n", id, psci ? 1u : 3u, (unsigned long long)entry, m.boots);
   fflush(stdout);
   return true;
 }
@@ -955,21 +1029,21 @@ void try_release(EmuState *state) {
     // On silicon the core would never run and nothing would say why. Name
     // it, once per distinct reason, so a payload that got the sequence wrong
     // learns what it got wrong.
-    if (why != m.last_refusal)
+    if (why != cluster.last_refusal)
       printf("[ccplex] CPU0 released from reset but cannot run: %s\n", why);
-    m.last_refusal = why;
+    cluster.last_refusal = why;
     fflush(stdout);
     return;
   }
-  m.last_refusal = nullptr;
-  start_cpu0(state);
+  cluster.last_refusal = nullptr;
+  start_core(state, 0, entry_vector(), false, 0);
 }
 
 // Out of reset but refused: on silicon the core simply starts the moment the
 // last missing piece (clock, partition, rail, vector) arrives, so every such
 // change looks again.
 void maybe_release(EmuState *state) {
-  if (m.cpu0 == Cpu0::Off && !held() && state)
+  if (cores[0].power == Power::Off && !held() && state)
     try_release(state);
 }
 
@@ -978,9 +1052,10 @@ void maybe_release(EmuState *state) {
 // ==========================================================================
 
 void ccplex_reset(EmuState *state) {
+  Core &m = cores[current_cpu];
   g_state = state;
   if (m.in_run) {
-    // A reset from inside CPU0's own slice: defer the teardown to the end
+    // A reset from inside an A57 slice: defer the teardown to the end
     // of the run.
     m.kill_pending = true;
     m.reset_pending = true;
@@ -988,42 +1063,54 @@ void ccplex_reset(EmuState *state) {
     uc_emu_stop(m.uc);
     return;
   }
-  destroy_engine();
-  uint32_t boots = m.boots;
-  m = Model();
-  m.boots = boots;
+  for (auto &c : cores) {
+    destroy_engine(c);
+    auto boots = c.boots;
+    c = Core{};
+    c.boots = boots;
+  }
+  for (auto &timer : cpu_tmr)
+    timer = CpuTmr{};
+  cluster = Cluster{};
+  current_cpu = 0;
+  gic_reset();
 }
 
 void ccplex_car_write(EmuState *state, uint32_t offset, uint32_t val) {
   switch (offset) {
-  case CAR_CCLK_BURST_POLICY: m.cclk_burst = val; maybe_release(state); break;
-  case CAR_PLLX_BASE:         m.pllx_base = val;  maybe_release(state); break;
-  case CAR_CLK_OUT_ENB_V:     m.clk_enb_v = val;  maybe_release(state); break;
-  case CAR_CLK_ENB_V_SET:     m.clk_enb_v |= val; maybe_release(state); break;
+  case CAR_CCLK_BURST_POLICY: cluster.cclk_burst = val; maybe_release(state); break;
+  case CAR_PLLX_BASE:         cluster.pllx_base = val;  maybe_release(state); break;
+  case CAR_CLK_OUT_ENB_V:     cluster.clk_enb_v = val;  maybe_release(state); break;
+  case CAR_CLK_ENB_V_SET:     cluster.clk_enb_v |= val; maybe_release(state); break;
   case CAR_CLK_ENB_V_CLR:
-    m.clk_enb_v &= ~val;
-    if ((val & (1u << CLK_V_CPUG)) && m.cpu0 == Cpu0::Running) {
-      // Clock stopped under a running core: it freezes where it is. Treat
-      // it as wedged until the next reset, which is how bdk always follows
-      // this write anyway.
-      printf("[ccplex] CPUG clock gated under a running CPU0 - core frozen\n");
-      m.cpu0 = Cpu0::Hung;
+    cluster.clk_enb_v &= ~val;
+    if (val & (1u << CLK_V_CPUG)) {
+      for (unsigned i = 0; i < GIC_NR_CPUS; ++i) {
+        auto &c = cores[i];
+        if (c.power == Power::Running) {
+          printf("[ccplex] CPUG clock gated under a running CPU%u - core frozen\n", i);
+          c.power = Power::Hung;
+          if (c.in_run)
+            uc_emu_stop(c.uc);
+        }
+      }
     }
     break;
   case CAR_RST_CPUG_CMPLX_SET:
   case CAR_RST_CPU_CMPLX_SET:
-    m.rst_cpug |= val;
-    if (val & (RST_CPU0_MASK | RST_NONCPU))
-      stop_cpu0("held in reset");
+    cluster.rst_cpug |= val;
+    for (unsigned i = 0; i < GIC_NR_CPUS; ++i)
+      if (val & (RST_CPU_MASK(i) | RST_SHARED))
+        stop_core(i, "held in reset");
     break;
-  case CAR_CLK_CPUG_CMPLX:     m.clk_cpug = val;   break;
-  case CAR_CLK_CPUG_CMPLX_SET: m.clk_cpug |= val;  break;
-  case CAR_CLK_CPUG_CMPLX_CLR: m.clk_cpug &= ~val; break;
+  case CAR_CLK_CPUG_CMPLX:     cluster.clk_cpug = val;   break;
+  case CAR_CLK_CPUG_CMPLX_SET: cluster.clk_cpug |= val;  break;
+  case CAR_CLK_CPUG_CMPLX_CLR: cluster.clk_cpug &= ~val; break;
   case CAR_RST_CPUG_CMPLX_CLR:
   case CAR_RST_CPU_CMPLX_CLR: {
     bool was_held = held();
-    m.rst_cpug &= ~val;
-    if (was_held && !held() && m.cpu0 == Cpu0::Off)
+    cluster.rst_cpug &= ~val;
+    if (was_held && !held() && cores[0].power == Power::Off)
       try_release(state);
     break;
   }
@@ -1035,18 +1122,18 @@ void ccplex_car_write(EmuState *state, uint32_t offset, uint32_t val) {
 bool ccplex_car_read(uint32_t offset, uint32_t *out) {
   switch (offset) {
   case CAR_CLK_OUT_ENB_V:
-    *out = m.clk_enb_v;
+    *out = cluster.clk_enb_v;
     return true;
   case CAR_RST_CPUG_CMPLX_SET:
   case CAR_RST_CPUG_CMPLX_CLR:
   case CAR_RST_CPU_CMPLX_SET:
   case CAR_RST_CPU_CMPLX_CLR:
-    *out = m.rst_cpug;
+    *out = cluster.rst_cpug;
     return true;
   case CAR_CLK_CPUG_CMPLX:
   case CAR_CLK_CPUG_CMPLX_SET:
   case CAR_CLK_CPUG_CMPLX_CLR:
-    *out = m.clk_cpug;
+    *out = cluster.clk_cpug;
     return true;
   default:
     return false;
@@ -1055,9 +1142,9 @@ bool ccplex_car_read(uint32_t offset, uint32_t *out) {
 
 uint32_t ccplex_sb_read(uint32_t offset) {
   switch (offset) {
-  case SB_CSR:             return m.sb_csr;
-  case SB_AA64_RESET_LOW:  return m.sb_rst_lo;
-  case SB_AA64_RESET_HIGH: return m.sb_rst_hi;
+  case SB_CSR:             return cluster.sb_csr;
+  case SB_AA64_RESET_LOW:  return cluster.sb_rst_lo;
+  case SB_AA64_RESET_HIGH: return cluster.sb_rst_hi;
   default:                 return 0;
   }
 }
@@ -1067,10 +1154,10 @@ void ccplex_sb_write(EmuState *state, uint32_t offset, uint32_t val) {
   case SB_CSR:
     // NS_RST_VEC_WR_DIS (bit 1) is sticky until reset. It only locks out
     // non-secure writers, and the vector write below does not check it.
-    m.sb_csr |= val;
+    cluster.sb_csr |= val;
     break;
-  case SB_AA64_RESET_LOW:  m.sb_rst_lo = val; maybe_release(state); break;
-  case SB_AA64_RESET_HIGH: m.sb_rst_hi = val & 0xFFF; maybe_release(state); break;
+  case SB_AA64_RESET_LOW:  cluster.sb_rst_lo = val; maybe_release(state); break;
+  case SB_AA64_RESET_HIGH: cluster.sb_rst_hi = val & 0xFFF; maybe_release(state); break;
   default: break;
   }
 }
@@ -1080,15 +1167,17 @@ void ccplex_partition_changed(EmuState *state, int part, bool on) {
     maybe_release(state);
     return;
   }
-  if (part == POWER_RAIL_CRAIL) stop_cpu0("CRAIL partition powergated");
-  if (part == POWER_RAIL_C0NC)  stop_cpu0("C0NC partition powergated");
-  if (part == POWER_RAIL_CE0)   stop_cpu0("CE0 partition powergated");
+  if (part == POWER_RAIL_CRAIL) stop_cluster("CRAIL partition powergated");
+  if (part == POWER_RAIL_C0NC)  stop_cluster("C0NC partition powergated");
+  if (part == POWER_RAIL_CE0)   stop_core(0, "CE0 partition powergated");
+  if (part >= POWER_RAIL_CE1 && part <= POWER_RAIL_CE1 + 2)
+    stop_core(1 + part - POWER_RAIL_CE1, "CE partition powergated");
 }
 
 void ccplex_rail_changed(EmuState *state) {
-  if (m.cpu0 != Cpu0::Off && !cpu_rail_on(state))
-    stop_cpu0(cpu_rail_fault(state) ? "CPU rail lost its output (fault injected)"
-                                    : "CPU rail switched off");
+  if (!cpu_rail_on(state))
+    stop_cluster(cpu_rail_fault(state) ? "CPU rail lost its output (fault injected)"
+                                       : "CPU rail switched off");
   else
     maybe_release(state);
 }
@@ -1096,18 +1185,20 @@ void ccplex_rail_changed(EmuState *state) {
 void ccplex_preconditions_changed(EmuState *state) { maybe_release(state); }
 
 void ccplex_bus_tick(EmuState *state) {
+  Core &m = cores[current_cpu];
   m.ns += NS_PER_BUS_ACCESS;
   m.bus_accesses++;
   state->emu_usec = m.ns / 1000;
-  // CPU0 can program and sample a shared timer within one parked BPMP
+  // Any core can program and sample a shared timer within one parked BPMP
   // slice. Make its status visible before dispatching that bus access.
   if (state->emu_usec >= state->bpmp_events.deadline())
     bpmp_tick(state);
 }
 
-uint64_t ccplex_now_us() { return m.ns / 1000; }
+uint64_t ccplex_now_us() { return cores[current_cpu].ns / 1000; }
 
 void ccplex_tmr_write(uint32_t off, uint32_t val) {
+  Core &m = cores[current_cpu];
   if (off < 0x90 || off >= 0xB0)
     return;
   CpuTmr &t = cpu_tmr[(off - 0x90) / 8];
@@ -1119,31 +1210,31 @@ void ccplex_tmr_write(uint32_t off, uint32_t val) {
     return;
   }
   t.ptv = val;                            // PTV: (re)armed now
-  t.armed_ns = m.ns;
+  t.armed_ns = g_bus_master == BUS_CPU0 ? m.ns : g_state->emu_usec * 1000;
 }
 
-bool ccplex_cpu0_running() { return m.cpu0 == Cpu0::Running && m.uc; }
+bool ccplex_cpu0_running() { return cores[0].power == Power::Running; }
 
-void ccplex_run(EmuState *state, uint64_t until_us) {
-  if (!ccplex_cpu0_running())
+bool ccplex_any_running() {
+  for (const Core &c : cores)
+    if (c.power == Power::Running)
+      return true;
+  return false;
+}
+
+static void run_core(EmuState *state, unsigned id, uint64_t target) {
+  Core &m = cores[id];
+  if (m.power != Power::Running || m.ns >= target)
     return;
-  uint64_t target = until_us * 1000;
-  if (m.ns >= target)
-    return;
-  // CPU0's clock stopped: the core keeps its state, time passes, nothing
-  // executes. Clearing CPU0_CLK_STP resumes it where it was.
-  if (m.clk_cpug & CPU0_CLK_STP) {
+  if (cluster.clk_cpug & CPU_CLK_STP(id)) {
     m.ns = target;
     return;
   }
+  current_cpu = id;
+  gic_select_cpu(id);
 
-  // While CPU0 runs, it is the bus master and "now" is its clock: every
-  // register model reads state->emu_usec, and must see CPU0's time - a
-  // model timing CPU0's own sequence (PERST# after Trefclkstable, say) has
-  // to measure it on the clock CPU0 waits on. Both are put back afterwards.
-  // CPU0 trails the BPMP by up to a slice, so a model both cores touch sees
-  // time step back at the switch; such models must not assume `now` only
-  // grows.
+  // BUS_CPU0 identifies any CCPLEX master. The selected engine supplies
+  // its local time to MMIO, then restores the BPMP's time after its slice.
   uint64_t bpmp_usec = state->emu_usec;
   BusMaster prev = g_bus_master;
   g_bus_master = BUS_CPU0;
@@ -1151,11 +1242,11 @@ void ccplex_run(EmuState *state, uint64_t until_us) {
   m.target_ns = target;
   m.in_run = true;
 
-  // The BPMP can only rewrite CPU0's code while it runs; parked, it cannot,
-  // and comparing hundreds of kernel pages before every slice is the one
-  // thing that would make a booted kernel crawl.
-  if (!state->bpmp_halted)
+  // A parked BPMP cannot have changed code, but a sibling might have
+  // done so even if it powered itself off at the end of the last slice.
+  if (!state->bpmp_halted || cluster.last_cpu != id)
     drop_stale_code();
+  cluster.last_cpu = id;
 
   // `until` is an address an A64 PC can never hold (it is not 4-aligned).
   // 0 would make a branch to address 0 end every slice before it starts.
@@ -1164,14 +1255,14 @@ void ccplex_run(EmuState *state, uint64_t until_us) {
     err = uc_emu_start(m.uc, m.pc, ~0ULL, 0, 0);
     commit_pending();
     uc_reg_read(m.uc, UC_ARM64_REG_PC, &m.pc);
-    if (err != UC_ERR_OK || m.kill_pending || m.cpu0 != Cpu0::Running || !m.irq_take)
+    if (err != UC_ERR_OK || m.kill_pending || m.power != Power::Running || !m.irq_take)
       break;
     // An interrupt was pending and unmasked at the block that starts at PC:
     // take it there, then carry on with the slice from the vector.
     m.irq_take = false;
     m.irqs_taken++;
     if (!take_exception(m.uc, m.pc, EXC_IRQ, 0, 0)) {
-      m.cpu0 = Cpu0::Hung;
+      m.power = Power::Hung;
       break;
     }
     uc_reg_read(m.uc, UC_ARM64_REG_PC, &m.pc);
@@ -1190,7 +1281,7 @@ void ccplex_run(EmuState *state, uint64_t until_us) {
     static uint64_t last_wall = 0, last_ret = 0;
     if (prof < 0)
       prof = getenv("RCM_EMU_CPU0_PROFILE") ? 1 : 0;
-    if (prof) {
+    if (prof && !id) {
       uint64_t wall = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now().time_since_epoch()).count();
       if (wall - last_wall >= 1000) {
@@ -1213,16 +1304,25 @@ void ccplex_run(EmuState *state, uint64_t until_us) {
   if (m.kill_pending) {
     m.kill_pending = false;
     const char *why = m.kill_reason ? m.kill_reason : "stopped";
-    m.cpu0 = Cpu0::Running;          // so stop_cpu0 does the teardown
-    stop_cpu0(why);
+    stop_core(id, why);
     if (m.reset_pending)
       ccplex_reset(state);
     return;
   }
-  if (err != UC_ERR_OK && m.cpu0 == Cpu0::Running) {
-    printf("[ccplex] CPU0 wedged at PC=0x%llX: %s\n",
+  if (err != UC_ERR_OK && m.power == Power::Running) {
+    printf("[ccplex] CPU%u wedged at PC=0x%llX: %s\n", id,
            (unsigned long long)m.pc, uc_strerror(err));
     fflush(stdout);
-    m.cpu0 = Cpu0::Hung;
+    m.power = Power::Hung;
   }
+}
+
+void ccplex_run(EmuState *state, uint64_t until_us) {
+  for (unsigned i = 0; i < GIC_NR_CPUS; ++i) {
+    if (state->lp0.sleeping || state->reboot_requested || !state->running)
+      break;
+    run_core(state, i, until_us * 1000);
+  }
+  current_cpu = 0;
+  gic_select_cpu(0);
 }

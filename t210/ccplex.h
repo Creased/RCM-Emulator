@@ -6,7 +6,7 @@
 struct EmuState;
 
 /*
- * CCPLEX CPU0 - the first Cortex-A57 of the Tegra X1's main CPU cluster.
+ * CCPLEX - four Cortex-A57 cores in the Tegra X1's main CPU cluster.
  *
  * An RCM payload runs on the BPMP, but it can boot CPU0 itself with bdk's
  * ccplex_boot_cpu0(): rail on, PLLX, CCLK, the CRAIL/C0NC/CE0 partitions,
@@ -21,11 +21,10 @@ struct EmuState;
  * missing something does not start the core, and says which precondition
  * was missing - on silicon the core would simply never run.
  *
- * Time: CPU0 keeps its own clock, advanced by the instructions it retires
- * and by the latency of each bus access it makes, and the main loop runs it
- * in short slices up to the BPMP's current time. WFE/WFI park it until the
- * end of the slice. Everything is a pure function of the instruction stream,
- * so runs stay deterministic.
+ * PSCI brings up further cores at EL1h. Each has a separate Unicorn engine,
+ * register file, clock, generic timers and interrupt interface. Run them in
+ * index order up to the BPMP's current time, charging for instructions and
+ * bus accesses. A WFE/WFI on one core leaves the others free to run.
  */
 
 // Power-on state: CPU0 in reset, no vector, clocks off.
@@ -48,22 +47,23 @@ void     ccplex_rail_changed(EmuState *state);
 // a core already out of reset but refused starts if nothing is missing now.
 void     ccplex_preconditions_changed(EmuState *state);
 
-// CPU0's own clock, in emulated microseconds: what TIMERUS reads from CPU0.
+// The currently executing A57's clock, in emulated microseconds.
 uint64_t ccplex_now_us();
 
-// Called by the MMIO front-end for every access CPU0 makes: charges the bus
-// latency to CPU0's clock before the access is dispatched.
+// Charge the active A57 for an MMIO access before dispatching it.
 void     ccplex_bus_tick(EmuState *state);
 
 // True while CPU0 is out of reset and executing (not parked on a hung bus).
 bool     ccplex_cpu0_running();
+// The BPMP must keep advancing time while any A57 is running.
+bool     ccplex_any_running();
 
 // TMR10..TMR13 (TMR base + 0x90..0xAF): the timers Tegra210 kernels use as
 // per-CPU clock event devices. Their interrupts go to GIC SPI 176..179 on
-// CPU0's clock.
+// the cluster's timeline.
 void     ccplex_tmr_write(uint32_t off, uint32_t val);
 
-// Run CPU0 until its clock reaches `until_us` - the BPMP's current time.
+// Advance each running A57 to `until_us`, the BPMP's current time.
 void     ccplex_run(EmuState *state, uint64_t until_us);
 
 #endif // T210_CCPLEX_H

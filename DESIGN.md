@@ -11,7 +11,7 @@ flowchart TB
     main["<b>main.cpp</b><br/>arg parsing, payload load, CLI<br/>emulation loop, auto-script state"]
 
     main -->|bpmp_run| uc["<b>Unicorn Engine</b><br/>ARM32 BPMP<br/>IRAM / DRAM / MMIO"]
-    main -->|ccplex_run| a57["<b>t210/ccplex</b><br/>2nd Unicorn engine, AArch64<br/>CCPLEX CPU0 (Cortex-A57)"]
+    main -->|ccplex_run| a57["<b>t210/ccplex</b><br/>Up to four Unicorn engines<br/>CCPLEX (Cortex-A57)"]
     a57 -->|MMIO callbacks| mmio
     a57 -.->|shares| uc
     main -->|sdl_display_*| sdl["<b>display/sdl_display</b><br/>DC window scan-out<br/>blend, turn, blit"]
@@ -46,10 +46,10 @@ touchscreen atomics, framebuffer parameters from the display controller, file
 descriptors for SD and eMMC images, and a deterministic `emu_usec` counter used
 for auto-script timing.
 
-Two processors can execute: the BPMP, which every RCM payload runs on, and -
-once a payload boots it - CPU0 of the CCPLEX. Each is its own Unicorn engine;
-both map the same host memory for IRAM, DRAM and TZRAM, and both reach the
-same peripheral models through one dispatch (see [CCPLEX CPU0](#ccplex-cpu0)).
+The BPMP starts every RCM payload. It can release CPU0 of the CCPLEX,
+which can then bring up three more A57s via PSCI. Each processor has its own
+Unicorn engine. The BPMP and A57s map the same host memory for IRAM, DRAM
+and TZRAM and share the MMIO dispatch (see [CCPLEX CPU0](#ccplex-cpu0)).
 
 ## Boot flow (Hekate as the example)
 
@@ -927,6 +927,17 @@ probe is the driving case: PCIe answers a CPU-complex master only (TRM ch.16 /
 ch.19: MSELECT is CCPLEX hardware, the BPMP-Lite is an AHB master), so it
 copies an AArch64 stub to DRAM, boots CPU0 at it, and supervises through a
 mailbox while the stub trains the link and enumerates the CYW4356.
+
+**Secondary cores.** PSCI `CPU_ON` validates the target and entry address,
+starts a fresh engine at EL1h and passes the SMC32 or SMC64 context in x0.
+`MPIDR_EL1.Aff0` identifies each core. Slices run in ascending index order.
+The scheduler keeps advancing time with CPU0 off if another A57 is online.
+The GIC distributor tracks the originating CPU of each software interrupt,
+routes shared IRQs by target mask and banks private interrupts by CPU.
+`CPU_OFF` stops only its caller. Restart resets that core's private state.
+The separate Unicorn engines have no shared exclusive monitor, so a guest
+depending on cross-core exclusive accesses can behave differently from
+hardware.
 
 **Release.** The model shadows the registers the boot sequence writes.
 `RST_CPUG_CMPLX` starts at its TRM reset value, `0x2000feef`, and the core

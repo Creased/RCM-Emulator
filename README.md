@@ -315,6 +315,14 @@ run: CPU rail off (MAX77621 VOUT_EN / MAX77620 GPIO5 EN pin)`. PCIe and
 MSELECT answer CPU0 only; the BPMP reads all ones from them, as measured on
 real consoles. Details in [DESIGN.md](DESIGN.md#ccplex-cpu0).
 
+### Starting the other A57s
+
+An AArch64 guest can use PSCI `CPU_ON` over SMC to start cores 1–3 at
+EL1h with the supplied context in x0. Each core has its own generic timers,
+GIC CPU interface and private interrupts. The four engines share RAM and
+take turns in core order. `CPU_OFF` parks the caller and `AFFINITY_INFO`
+reports whether a core is online.
+
 ### Booting Linux on CPU0
 
 `linux/` boots an arm64 kernel Image, switchroot's L4T 4.9 for instance, the
@@ -380,6 +388,7 @@ make test-mmufault                          # CPU0 aborts with the MMU enabled (
 make test-gpu                               # GMMU, GPFIFO copies and syncpoints on both SoCs
 make test-writes                            # Compare nine snapshots with write tracking off and on
 make test-lp0                               # Power wake, retention, masked and invalid resume cases
+make test-smp                               # Four A57s, PSCI, SGIs and private timer interrupts
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
@@ -675,7 +684,7 @@ flowchart LR
     t210 --> mmio["mmio.{h,cpp}<br/>memory_map.h<br/>regcache.h, tegra_bl.h"]
     t210 --> dma["dma_bus.{h,cpp}<br/>Device DMA and Tegra SMMU"]
     t210 --> gpu["gpu, gpu_channel, gpu_memory<br/>Maxwell GPFIFO, DMA copy and GMMU"]
-    t210 --> cpus["bpmp.{h,cpp} BPMP clock<br/>ccplex.{h,cpp} CPU0 (A57)<br/>gic.{h,cpp} GIC-400"]
+    t210 --> cpus["bpmp.{h,cpp} BPMP clock<br/>ccplex.{h,cpp} Four A57s<br/>gic.{h,cpp} GIC-400"]
     t210 --> pcie["pcie.{h,cpp}<br/>root complex + CYW4356"]
     pcie --> wifi["bcm4356, bcm4356_msgbuf, bcm4356_wl<br/>chip memory, rings and offline Wi-Fi"]
     t210 --> se["se_engine.{h,cpp}<br/>AES-128, SHA-256, RSA, RNG"]
@@ -690,9 +699,9 @@ For implementation details, see [DESIGN.md](DESIGN.md).
 
 ## Limitations
 
-- **BPMP plus one A57.** CPU0 has its own GIC and timer model. Secondary
-  cores and full guest exception delivery remain unsupported. An unhandled
-  CPU0 fault stops that core and prints a diagnostic.
+- **Multicore execution.** The A57s run in bounded slices. Separate Unicorn
+  engines lack a shared exclusive monitor and hardware cache coherence.
+  An unhandled guest exception stops the affected core with a diagnostic.
 - **Subset of MMIO (Memory-Mapped I/O).** Peripherals are modelled to the depth
   required by the payloads above. New payloads may exercise registers that fall
   through to the default catch-all and need handlers added.

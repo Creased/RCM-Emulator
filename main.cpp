@@ -321,12 +321,12 @@ void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
             next = std::min(next, poll);
             next = std::min(next, s->gpio_input_us);
         }
-        if (ccplex_cpu0_running()) next = std::min(next, s->emu_usec + CPU0_QUANTUM_US);
+        if (ccplex_any_running()) next = std::min(next, s->emu_usec + CPU0_QUANTUM_US);
 
         s->bpmp_slept_us += next - s->emu_usec;
         s->emu_usec = next;
         bpmp_clock_jumped();
-        if (ccplex_cpu0_running()) {
+        if (ccplex_any_running()) {
             ccplex_run(s, next);
             dock_tick(s);
         }
@@ -347,7 +347,7 @@ void bpmp_sleep(EmuState *s, uint64_t until, bool wake_irq) {
                 if (s->paused) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             } while (s->paused && s->running && !s->reboot_requested);
             if (!s->running || s->reboot_requested) break;
-            if (!ccplex_cpu0_running() && input_script_deadline() == UINT64_MAX &&
+            if (!ccplex_any_running() && input_script_deadline() == UINT64_MAX &&
                 events.wake_deadline() == UINT64_MAX && until == UINT64_MAX)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -947,7 +947,7 @@ int main(int argc, char *argv[]) {
                     // The BPMP parked itself for good after handing off to
                     // CPU0. It retires nothing; time runs on for CPU0 at the
                     // rate the BPMP's clock would have advanced it.
-                    if (!ccplex_cpu0_running()) {
+                    if (!ccplex_any_running()) {
                         printf("[emu] BPMP halted and CPU0 stopped, shutting down emulator\n");
                         state.running = false;
                         break;
@@ -967,7 +967,7 @@ int main(int argc, char *argv[]) {
                     continue;
                 }
                 uint64_t budget = batch_end - state.insn_count;
-                if (ccplex_cpu0_running() && budget > CPU0_QUANTUM_INSTRUCTIONS)
+                if (ccplex_any_running() && budget > CPU0_QUANTUM_INSTRUCTIONS)
                     budget = CPU0_QUANTUM_INSTRUCTIONS;
 
                 uc_reg_read(uc, UC_ARM_REG_PC, &pc);

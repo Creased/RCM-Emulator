@@ -75,6 +75,7 @@ WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -l
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
 .PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0
+.PHONY: test-smp
 
 all: $(OUTPUT)
 
@@ -254,7 +255,17 @@ test-lp0: $(OUTPUT) tests/lp0/state tests/lp0/payload.bin
 	./tests/lp0/state
 	sh tests/lp0/run.sh ./$(OUTPUT) tests/lp0/payload.bin
 
-test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0 tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
+tests/smp/gic: tests/smp/gic.cpp t210/gic.o
+	$(CXX) $(CXXFLAGS) -o $@ tests/smp/gic.cpp t210/gic.o
+
+tests/smp/payload.bin: tests/smp/build.sh tests/smp/payload.c tests/smp/cpu0.S tests/ccplex/link.ld
+	sh tests/smp/build.sh
+
+test-smp: $(OUTPUT) tests/smp/gic tests/smp/payload.bin
+	./tests/smp/gic
+	sh tests/smp/run.sh ./$(OUTPUT) tests/smp/payload.bin
+
+test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes test-lp0 test-smp tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
@@ -270,6 +281,7 @@ clean:
 	      tests/gpu/memory tests/gpu/memory.d tests/gpu/payload.elf tests/gpu/payload.bin tests/gpu/out_*.log \
 	      tests/writes/pages tests/writes/pages.d tests/writes/payload.elf tests/writes/payload.bin tests/writes/out_*.log \
 	      tests/lp0/state tests/lp0/state.d tests/lp0/payload.elf tests/lp0/payload.bin tests/lp0/out_*.log \
+	      tests/smp/gic tests/smp/gic.d tests/smp/payload.bin tests/smp/out_*.log \
 	      tests/joycon/payload.elf tests/joycon/payload.bin tests/joycon/out.log \
 	      tests/joycon/transport tests/joycon/transport.d \
 	      tests/storage/payload.elf tests/storage/payload.bin tests/storage/out.log \

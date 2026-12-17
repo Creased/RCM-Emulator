@@ -3280,11 +3280,11 @@ static void flow_write(EmuState *state, uint64_t addr, uint32_t val) {
 
     // WAITEVENT | JTAG at a payload handoff. A watchdog can still reset
     // the SoC while the BPMP is parked with no CPU0 to keep time for it.
-    if (!ccplex_cpu0_running() && state->bpmp_events.wake_deadline(false) != UINT64_MAX) {
+    if (!ccplex_any_running() && state->bpmp_events.wake_deadline(false) != UINT64_MAX) {
       bpmp_sleep(state, UINT64_MAX, false);
       if (state->reboot_requested || !state->running) return;
     }
-    if (ccplex_cpu0_running()) {
+    if (ccplex_any_running()) {
       printf("[flow] BPMP halted for good (val=0x%08X); CPU0 runs on\n", val);
       fflush(stdout);
       state->bpmp_halted = true;
