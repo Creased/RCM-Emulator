@@ -31,6 +31,7 @@
 #include "t210/dock.h"
 #include "t210/memory_map.h"
 #include "t210/mmio.h"
+#include "t210/write_hook.h"
 #include "display/sdl_display.h"
 #include "display/config_window.h"
 #include "display/console_window.h"
@@ -190,6 +191,12 @@ static uc_engine *setup_emulation(EmuState *state, uint8_t *payload, size_t payl
     // unchanged.
     state->dram_ptr = state->dram_low_ptr + (0xC0000000ULL - DRAM_BASE);
     state->dma.bind(state->iram_ptr, IRAM_SIZE, state->dram_low_ptr, DRAM_WINDOW_SIZE);
+    const char *track = std::getenv("RCM_EMU_TRACK_WRITES");
+    if (track && !std::strcmp(track, "1")) {
+        state->writes.bind(state->iram_ptr, state->dram_low_ptr);
+        state->dma.track_writes(&state->writes);
+        track_cpu_stores(uc, state->writes);
+    }
 
     // ---- Map Framebuffer pointer ----
     state->fb_ptr = state->dram_low_ptr + (FB_BASE - DRAM_BASE);
@@ -719,6 +726,7 @@ int main(int argc, char *argv[]) {
             // Fresh zero pages rather than a memset, which made all 2 GB
             // resident.
             zeroed_reset(state.dram_low_ptr, DRAM_WINDOW_SIZE);
+            state.writes.invalidate();
             fill_fb_background(&state);
             size_t reload = state.payload_len;
             if (reload > IRAM_SIZE - (IPL_LOAD_ADDR - IRAM_BASE))
@@ -958,6 +966,10 @@ int main(int argc, char *argv[]) {
 
     // Cleanup
     printf("\n[emu] Shutting down...\n");
+    if (state.writes.active())
+        printf("[writes] clean frames=%llu dirty frames=%llu\n",
+               (unsigned long long)state.writes.clean_count(),
+               (unsigned long long)state.writes.dirty_count());
 
     uint32_t final_pc;
     uc_reg_read(uc, UC_ARM_REG_PC, &final_pc);

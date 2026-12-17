@@ -22,6 +22,7 @@
 #include "t210/dc_timing.h"
 #include "t210/dma_bus.h"
 #include "t210/joycon_rail.h"
+#include "t210/write_tracker.h"
 
 // Bluetooth radio behaviour, selected by `[bluetooth] radio=` in rcm_emu.ini
 // or `--bt-radio` on the command line. The Broadcom CYW4356 model in
@@ -362,6 +363,7 @@ struct EmuState {
     uint8_t *iram_ptr = nullptr;
     uint8_t *fb_ptr   = nullptr;
     DmaBus dma;
+    WriteTracker writes;
 
     // SDMMC1 State
     uint32_t sdmmc_arg = 0;

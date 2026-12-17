@@ -177,6 +177,7 @@ struct Win {
   uint32_t xf = 0, layer = 0, blend_layer = 0, blend_match = 0;
   size_t len = 0;
   const uint8_t *mem = nullptr;
+  uint64_t generation = 0; // physical page version or translated copy revision
 };
 
 // Byte offset of surface pixel (sx, sy).
@@ -288,14 +289,65 @@ bool load_window(EmuState *state, uc_engine *uc, unsigned head, int idx,
     constexpr uint64_t end = DRAM_BASE + DRAM_WINDOW_SIZE;
     if (w.addr >= end || w.len > end - w.addr)
       return false;
-    if (state->dram_low_ptr && w.addr >= DRAM_BASE) {
+    if (state->dram_low_ptr && w.addr >= DRAM_BASE)
       w.mem = state->dram_low_ptr + (w.addr - DRAM_BASE);
+    else if (state->iram_ptr && w.addr >= IRAM_BASE &&
+             w.addr - IRAM_BASE < IRAM_SIZE &&
+             w.len <= IRAM_SIZE - (w.addr - IRAM_BASE))
+      w.mem = state->iram_ptr + (w.addr - IRAM_BASE);
+    if (w.mem) {
+      if (head == 0)
+        w.generation = state->writes.generation(w.mem, w.len);
       return true;
     }
   }
-  // Both heads compose synchronously on the emulator thread. Reuse the
-  // storage, but fetch again before the frame cache check: the same IOVA
-  // can name different pages or lose permissions between frames.
+  // Validate the entire translated panel on every frame. Even if the IOVA
+  // is unchanged, permissions and the backing pages may have changed.
+  if (translated && head == 0) {
+    std::vector<uint8_t *> pages;
+    if (!state->dma.map_pages(client, w.addr, w.len, false, pages))
+      return false;
+    struct CachedPage {
+      const uint8_t *start = nullptr;
+      uint64_t version = 0;
+    };
+    struct Surface {
+      std::vector<uint8_t> bytes;
+      std::vector<CachedPage> keys;
+      uint64_t revision = 0;
+      size_t first = 0;
+    };
+    static Surface panel[4];
+    auto &s = panel[idx];
+    size_t off = w.addr & 4095;
+    bool resize = s.bytes.size() != w.len || s.first != off;
+    s.first = off;
+    s.bytes.resize(w.len);
+    s.keys.resize(pages.size());
+    bool changed = resize;
+    size_t pos = 0;
+    for (size_t i = 0; i < pages.size(); ++i) {
+      auto *src = pages[i] + off;
+      auto *dst = s.bytes.data() + pos;
+      size_t n = std::min(w.len - pos, 4096 - off);
+      auto &key = s.keys[i];
+      uint64_t version = state->writes.generation(src, n);
+      if (resize || !version || key.start != src || key.version != version) {
+        if (resize || memcmp(src, dst, n)) {
+          memcpy(dst, src, n);
+          changed = true;
+        }
+        key = {src, version};
+      }
+      pos += n;
+      off = 0;
+    }
+    if (changed) ++s.revision;
+    w.mem = s.bytes.data();
+    w.generation = s.revision;
+    return true;
+  }
+  // The TV and non-RAM fallbacks compose synchronously on the same thread.
   static std::vector<uint8_t> scratch[4];
   auto &copy = scratch[idx];
   copy.resize(w.len);
@@ -491,6 +543,30 @@ void tv_update(EmuState *state, uc_engine *uc) {
   SDL_RenderPresent(tv_renderer);
 }
 
+// Direct and translated surfaces can provide a stable byte revision.
+// Untracked direct windows still use an exact byte comparison.
+struct PanelSurface {
+  const uint8_t *host = nullptr;
+  uint64_t generation = 0;
+  std::vector<uint8_t> bytes;
+
+  bool unchanged(const Win &w) {
+    if (w.generation) {
+      bool same = host == w.mem && generation == w.generation;
+      host = w.mem;
+      generation = w.generation;
+      bytes.clear();
+      return same;
+    }
+    host = nullptr;
+    generation = 0;
+    if (bytes.size() == w.len && !memcmp(bytes.data(), w.mem, w.len))
+      return true;
+    bytes.assign(w.mem, w.mem + w.len);
+    return false;
+  }
+};
+
 void compose_panel(EmuState *state, uc_engine *uc) {
   // The windows on show, bottom first. Until the payload programs the DC,
   // the emulator's own framebuffer stands in as window A.
@@ -561,14 +637,16 @@ void compose_panel(EmuState *state, uc_engine *uc) {
   static std::vector<uint64_t> last_shape, last_where;
   static uint64_t last_color = 0;
   const auto &color = state->dc[0].color;
-  static std::vector<uint8_t> last_bytes;
-  size_t total = 0;
-  for (const Win &w : wins)
-    total += w.len;
-  bool same = color.generation == last_color && shape == last_shape && where == last_where &&
-              last_bytes.size() == total;
-  for (size_t i = 0, pos = 0; same && i < wins.size(); pos += wins[i++].len)
-    same = memcmp(last_bytes.data() + pos, wins[i].mem, wins[i].len) == 0;
+  static PanelSurface surfaces[4];
+  bool same = color.generation == last_color && shape == last_shape &&
+              where == last_where;
+  bool tracked = !wins.empty();
+  for (const Win &w : wins) {
+    // Refresh every slot even if an earlier window already changed.
+    same &= surfaces[w.idx].unchanged(w);
+    tracked &= w.generation != 0;
+  }
+  state->writes.frame(same && tracked);
 
   if (!same) {
     // Log layout changes, but not moves: bdk slides its log window in.
@@ -578,12 +656,6 @@ void compose_panel(EmuState *state, uc_engine *uc) {
     last_shape = shape;
     last_where = where;
     last_color = color.generation;
-    last_bytes.resize(total);
-    size_t pos = 0;
-    for (const Win &w : wins) {
-      memcpy(last_bytes.data() + pos, w.mem, w.len);
-      pos += w.len;
-    }
     g_snapshot_pending = true;
 
     static std::vector<uint32_t> panel;

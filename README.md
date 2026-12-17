@@ -218,6 +218,18 @@ VIC leaves the target untouched on a failed transfer. A scanout fault hides
 the affected window until the guest fixes the mapping. The memory controller
 can signal faults through GIC interrupt 109.
 
+## Tracking RAM writes
+
+Set `RCM_EMU_TRACK_WRITES=1` to track 4 KiB pages written by both Unicorn
+engines, DMA and direct device writes. An unchanged panel can then skip its
+byte comparison, and CPU0 can skip checking unchanged code pages. The final
+`[writes]` line counts clean and dirty panel frames. Tracking costs about
+4 MiB of metadata plus a hook on guest stores. It is off by default because
+the hook can cost more than comparing a frame for write-heavy guests.
+
+Translated panels always revalidate their page mappings. With tracking off,
+the compositor compares mapped pages directly and only copies changed bytes.
+
 ## Headless Maxwell copies
 
 The GM20B model runs GPFIFO command buffers on both Erista and Mariko.
@@ -354,6 +366,7 @@ make UNICORN_DIR="$d/prefix" test-mmufault
 make test                                   # All suites below (arm-none-eabi-gcc, AArch64 GCC, Python 3)
 make test-mmufault                          # CPU0 aborts with the MMU enabled (Unicorn 2.1+)
 make test-gpu                               # GMMU, GPFIFO copies and syncpoints on both SoCs
+make test-writes                            # Compare nine snapshots with write tracking off and on
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets

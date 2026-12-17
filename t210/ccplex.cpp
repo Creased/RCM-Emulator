@@ -20,6 +20,7 @@
 #include "mmio.h"
 #include "pcie.h"
 #include "gic.h"
+#include "write_hook.h"
 
 // ==========================================================================
 // Registers (bdk soc/clock.h, soc/t210.h, soc/pmc.h; Tegra X1 TRM ch.5/16)
@@ -166,6 +167,7 @@ EmuState *g_state = nullptr;
 // drop_stale_code().
 struct CodePage {
   uint64_t base;
+  uint64_t version;
   uint8_t bytes[4096];
 };
 std::vector<std::unique_ptr<CodePage>> code_pages;
@@ -501,6 +503,7 @@ void note_code_page(uint64_t address) {
     return;
   auto p = std::make_unique<CodePage>();
   p->base = base;
+  p->version = g_state->writes.generation(src, 4096);
   memcpy(p->bytes, src, 4096);
   code_pages.push_back(std::move(p));
 }
@@ -508,7 +511,13 @@ void note_code_page(uint64_t address) {
 void drop_stale_code() {
   for (auto &p : code_pages) {
     const uint8_t *now = host_ptr(p->base, 4096);
-    if (!now || memcmp(now, p->bytes, 4096) == 0)
+    if (!now)
+      continue;
+    uint64_t version = g_state->writes.generation(now, 4096);
+    if (version && p->version == version)
+      continue;
+    p->version = version;
+    if (memcmp(now, p->bytes, 4096) == 0)
       continue;
     uc_ctl_remove_cache(m.uc, p->base, p->base + 4096);
     memcpy(p->bytes, now, 4096);
@@ -892,6 +901,8 @@ bool start_cpu0(EmuState *state) {
   }
   mmio_map_bus(uc, state);
   uc_mem_write(uc, RESET_TRAMPOLINE, &A64_ERET, sizeof(A64_ERET));
+  state->writes.physical(RESET_TRAMPOLINE, sizeof(A64_ERET));
+  track_cpu_stores(uc, state->writes);
 
   uint64_t v = PSTATE_EL3H_DAIF;
   uc_reg_write(uc, UC_ARM64_REG_PSTATE, &v);

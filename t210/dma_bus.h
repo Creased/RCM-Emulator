@@ -5,6 +5,8 @@
 #include <initializer_list>
 #include <vector>
 
+class WriteTracker;
+
 enum class DmaClient {
   Usb2, Xusb, Sdmmc1, Sdmmc4, Afi, Vic,
   DcA, DcB, DcC, DcD, DcT, DcbA, DcbB, DcbC, DcCursor, DcbCursor, Gpu, Count
@@ -23,6 +25,7 @@ public:
   void bind(uint8_t *iram, size_t iram_size, uint8_t *dram, size_t dram_size);
   void reset();
   void set_irq(void (*callback)(bool));
+  void track_writes(WriteTracker *tracker) { writes_ = tracker; }
   bool mc_read(uint32_t offset, uint32_t &value) const;
   bool mc_write(uint32_t offset, uint32_t value);
 
@@ -42,6 +45,7 @@ public:
   }
 
 private:
+  WriteTracker *writes_ = nullptr;
   struct Registers {
     uint32_t status = 0, mask = 0, captured = 0, error = 0, error_address = 0;
     uint32_t config = 0, asid = 0;

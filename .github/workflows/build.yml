@@ -82,6 +82,7 @@ jobs:
             tests/bpmp/out.log
             tests/dma/out.log
             tests/gpu/out_*.log
+            tests/writes/out_*.log
             tests/wifi/out_*.log
             tests/se/out.log
             tests/usb/out_*.log

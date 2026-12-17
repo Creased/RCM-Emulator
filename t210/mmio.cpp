@@ -4010,6 +4010,14 @@ struct VicSurface {
     offset += first;
     return pages[offset >> 12] + (offset & 4095);
   }
+
+  void mark_written(WriteTracker &writes, size_t length) const {
+    if (!writes.active()) return;
+    if (linear)
+      writes.host(linear, length);
+    else
+      for (auto *p : pages) writes.host(p, 4096);
+  }
 };
 
 static bool vic_load_config(EmuState *state) {
@@ -4146,6 +4154,7 @@ static void vic_compose(EmuState *state) {
     }
   }
 
+  dst.mark_written(state->writes, out_len);
   uint32_t xf = (flip_x ? dcwin::XF_FLIP_X : 0) |
                 (flip_y ? dcwin::XF_FLIP_Y : 0) |
                 (transpose ? dcwin::XF_TRANSPOSE : 0);

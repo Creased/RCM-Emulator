@@ -6,6 +6,7 @@ tests/storage/block_image
 tests/bpmp/events
 tests/dma/bus
 tests/gpu/memory
+tests/writes/pages
 tests/wifi/commands
 tests/wifi/transport
 tests/display/color

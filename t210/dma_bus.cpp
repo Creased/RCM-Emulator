@@ -1,5 +1,6 @@
 #include "dma_bus.h"
 #include "memory_map.h"
+#include "write_tracker.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -377,7 +378,10 @@ bool DmaBus::writev(DmaClient client, const DmaWrite *writes, size_t count) {
                  static_cast<const uint8_t *>(w.src)))
       return false;
   }
-  for (const auto &span : spans)
+  for (const auto &span : spans) {
     std::memcpy(span.ram, span.src, span.size);
+    if (writes_)
+      writes_->host(span.ram, span.size);
+  }
   return true;
 }

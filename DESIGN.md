@@ -172,6 +172,22 @@ translation enables. A missing page suppresses the affected window for that
 frame. Scanout with translation runs at guest frame boundaries so headless
 execution and visible rendering raise the same faults.
 
+### Write tracking
+
+The [page tracker](t210/write_tracker.h) assigns increasing versions to
+physical IRAM and DRAM pages. A range uses its largest version. A write to any
+page then advances the range, even if a different page previously had the
+largest version. Reset advances the baseline for all pages. The display and
+CPU code caches read versions independently and never clear each other's
+history. Unknown memory ranges and untracked builds use byte comparisons.
+
+When enabled, both Unicorn engines register store hooks. DMA marks resolved
+physical spans after committing writes, including SDMMC, USB, AFI and GPU
+output. VIC marks the mapped target and the Security Engine marks output
+buffers. The panel checks layout, position, color state and physical
+versions. For translated scanout it also checks read permission and each
+page's identity before reusing bytes.
+
 ### Maxwell channels
 
 GM20B BAR0 starts at `0x57000000`. Bind one of 128 channels at offset

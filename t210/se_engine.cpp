@@ -589,6 +589,7 @@ static void rsa_op(EmuState *state, uint32_t dst_kind) {
     LLDesc out_ll{};
     if (read_ll(state->uc, reg_out_ll_addr, &out_ll) && out_ll.size) {
       uint32_t copy = out_ll.size < (uint32_t)n * 4 ? out_ll.size : n * 4;
+      state->writes.physical(out_ll.addr, copy);
       if (uc_mem_write(state->uc, out_ll.addr, rsa_output, copy) != UC_ERR_OK) {
         op_fail("RSA output", out_ll.addr);
         return;
@@ -628,6 +629,7 @@ static void rng_op(EmuState *state, uint32_t dst_kind) {
       uint32_t len = out_ll.size < blocks * 16 ? out_ll.size : blocks * 16;
       std::vector<uint8_t> buf(len);
       rng_fill(buf.data(), len);
+      state->writes.physical(out_ll.addr, len);
       if (uc_mem_write(state->uc, out_ll.addr, buf.data(), len) != UC_ERR_OK) {
         op_fail("RNG output", out_ll.addr);
         return;
@@ -757,6 +759,7 @@ static void op_start(EmuState *state) {
   if (dst_kind == DST_MEMORY) {
     if (got_out && out_ll.size) {
       uint32_t copy = (out_ll.size < total_bytes) ? out_ll.size : total_bytes;
+      state->writes.physical(out_ll.addr, copy);
       if (uc_mem_write(state->uc, out_ll.addr, out_buf.data(), copy) != UC_ERR_OK) {
         op_fail("AES output", out_ll.addr);
         return;
@@ -800,10 +803,12 @@ static void ctx_save(EmuState *state) {
     aes::key_expand(srk, rk);
     aes::encrypt_block(blk, ctx_chain, rk);
     LLDesc out_ll{};
-    if (read_ll(state->uc, reg_out_ll_addr, &out_ll) && out_ll.size >= 16 &&
-        uc_mem_write(state->uc, out_ll.addr, ctx_chain, 16) != UC_ERR_OK) {
-      op_fail("context save output", out_ll.addr);
-      return;
+    if (read_ll(state->uc, reg_out_ll_addr, &out_ll) && out_ll.size >= 16) {
+      state->writes.physical(out_ll.addr, 16);
+      if (uc_mem_write(state->uc, out_ll.addr, ctx_chain, 16) != UC_ERR_OK) {
+        op_fail("context save output", out_ll.addr);
+        return;
+      }
     }
   } else if (src == CTX_SRC_SRK && reg_config != 0) {
     for (int i = 0; i < 4; ++i) {

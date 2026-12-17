@@ -74,7 +74,7 @@ WIN_CXXFLAGS = -Wall -g -O2 -std=c++17 -MMD -MP -I. -I$(IMGUI_DIR)              
 WIN_LIBS = -lmingw32 -lSDL2main -lSDL2 -lunicorn -lpthread            -lwinmm -limm32 -lole32 -loleaut32 -lversion -lsetupapi -lcfgmgr32            -lcomdlg32 -lgdi32 -lrpcrt4 -lws2_32 -luuid -lshell32 -ladvapi32 -luser32
 WIN_LDFLAGS = -static -static-libgcc -static-libstdc++
 
-.PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu
+.PHONY: all clean windows test test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes
 
 all: $(OUTPUT)
 
@@ -162,7 +162,10 @@ tests/dma/bus: tests/dma/bus.cpp t210/dma_bus.o t210/dma_bus.h t210/memory_map.h
 tests/gpu/memory: tests/gpu/memory.cpp t210/gpu_memory.o t210/dma_bus.o
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-tests/gpu/payload.bin: tests/gpu/payload.c tests/ccplex/link.ld
+tests/writes/pages: tests/writes/pages.cpp t210/dma_bus.o t210/write_tracker.h
+	$(CXX) $(CXXFLAGS) -o $@ $< t210/dma_bus.o
+
+tests/gpu/payload.bin tests/writes/payload.bin: tests/%/payload.bin: tests/%/payload.c tests/ccplex/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -T tests/ccplex/link.ld -o $(@:.bin=.elf) $<
 	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
 
@@ -240,7 +243,11 @@ test-gpu: $(OUTPUT) tests/gpu/memory tests/gpu/payload.bin
 	./tests/gpu/memory
 	sh tests/gpu/run.sh ./$(OUTPUT) tests/gpu/payload.bin
 
-test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
+test-writes: $(OUTPUT) tests/writes/pages tests/writes/payload.bin
+	./tests/writes/pages
+	sh tests/writes/run.sh ./$(OUTPUT) tests/writes/payload.bin
+
+test: test-display test-storage test-bpmp test-dma test-wifi test-mmufault test-gpu test-writes tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
@@ -254,6 +261,7 @@ clean:
 	      $(KERNEL_PAYLOADS) tests/kernelcpu/out.log tests/kernelcpu/out_portable.log \
 	      $(MMU_PAYLOADS) tests/mmufault/out_*.log \
 	      tests/gpu/memory tests/gpu/memory.d tests/gpu/payload.elf tests/gpu/payload.bin tests/gpu/out_*.log \
+	      tests/writes/pages tests/writes/pages.d tests/writes/payload.elf tests/writes/payload.bin tests/writes/out_*.log \
 	      tests/joycon/payload.elf tests/joycon/payload.bin tests/joycon/out.log \
 	      tests/joycon/transport tests/joycon/transport.d \
 	      tests/storage/payload.elf tests/storage/payload.bin tests/storage/out.log \
