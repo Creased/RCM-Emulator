@@ -1656,6 +1656,62 @@ static void dc_check_scanout(EmuState *s, unsigned id) {
   }
 }
 
+// Tegra210 host1x sync registers shared by display, DSI and GPU.
+static constexpr uint64_t SyncStatus = HOST1X_BASE + 0x2F80;
+static constexpr uint64_t SyncDisable = HOST1X_BASE + 0x3000;
+static constexpr uint64_t SyncEnable = HOST1X_BASE + 0x3020;
+static constexpr uint64_t SyncCount = HOST1X_BASE + 0x3080;
+static constexpr uint64_t SyncThreshold = HOST1X_BASE + 0x3480;
+static constexpr unsigned Syncpoints = 192, SyncBanks = Syncpoints / 32;
+static uint32_t sync_enabled[SyncBanks], sync_status[SyncBanks];
+
+static void sync_update_irq() {
+  bool active = false;
+  for (unsigned bank = 0; bank < SyncBanks; ++bank)
+    active |= (sync_status[bank] & sync_enabled[bank]) != 0;
+  gic_set_spi(65, active);
+}
+
+static bool sync_reached(unsigned id, uint32_t count) {
+  return (count - mmio_regs.get(SyncThreshold + 4 * id)) < 0x80000000u;
+}
+
+static void sync_increment(unsigned id, uint32_t delta = 1) {
+  if (id >= Syncpoints)
+    return;
+  uint32_t &count = mmio_regs[SyncCount + 4 * id];
+  uint32_t previous = count;
+  count += delta;
+  uint32_t bit = 1u << (id % 32);
+  if ((sync_enabled[id / 32] & bit) && !sync_reached(id, previous) &&
+      sync_reached(id, count)) {
+    sync_status[id / 32] |= bit;
+    sync_update_irq();
+  }
+}
+
+static bool sync_interrupt_write(uint64_t addr, uint32_t val) {
+  if (addr >= SyncStatus && addr < SyncStatus + 4 * SyncBanks) {
+    sync_status[(addr - SyncStatus) / 4] &= ~val;
+  } else if (addr >= SyncDisable && addr < SyncDisable + 4 * SyncBanks) {
+    sync_enabled[(addr - SyncDisable) / 4] &= ~val;
+  } else if (addr >= SyncEnable && addr < SyncEnable + 4 * SyncBanks) {
+    unsigned bank = (addr - SyncEnable) / 4;
+    uint32_t newly_enabled = val & ~sync_enabled[bank];
+    sync_enabled[bank] |= val;
+    // The producer can reach its threshold before the CPU arms the IRQ.
+    for (unsigned bit = 0; bit < 32; ++bit) {
+      unsigned id = bank * 32 + bit;
+      if ((newly_enabled & (1u << bit)) && sync_reached(id, mmio_regs.get(SyncCount + 4 * id)))
+        sync_status[bank] |= 1u << bit;
+    }
+  } else {
+    return false;
+  }
+  sync_update_irq();
+  return true;
+}
+
 void display_tick(EmuState *s) {
   if (s->emu_usec < s->display_deadline_us) return;
   uint64_t elapsed[2] = {};
@@ -1669,10 +1725,8 @@ void display_tick(EmuState *s) {
     dc_check_scanout(s, id);
     // DC_CMD_CONT_SYNCPT_VSYNC counts even masked frames, including
     // every frame crossed in one FLOW sleep (panel 9, dock normally 11).
-    if (head.syncpt & (1u << 8)) {
-      uint64_t reg = HOST1X_BASE + 0x3080 + 4 * (head.syncpt & 0xFF);
-      mmio_regs[reg] = mmio_regs.get(reg) + (uint32_t)elapsed[id];
-    }
+    if (head.syncpt & (1u << 8))
+      sync_increment(head.syncpt & 0xFF, (uint32_t)elapsed[id]);
     gic_set_spi(73 + id, t.irq());
     if (t.mode() == 2) head.one_shot_valid = true;
   }
@@ -3315,10 +3369,8 @@ uint32_t clk_rst_read(EmuState *state, uint64_t addr) {
     if (offset != b->reg) // a strobe of a bank another model keeps
       return clk_rst_read(state, CLK_RST_BASE + b->reg);
   }
-  // PLL_BASE registers (per Hekate bdk/soc/clock.h): each PLL has an _BASE
-  // register where bit 30 = ENABLE and bit 27 = LOCK. After enabling a PLL
-  // the boot code polls bit 27 until set. Real silicon locks within ~1ms;
-  // here a PLL is locked as soon as it is enabled.
+  // Most PLLs use ENABLE at bit 30 and LOCK at bit 27. The lock detector
+  // asserts immediately once the modeled PLL is enabled and out of reset.
   // Offsets: PLLC=0x80, PLLM=0x90, PLLP=0xA0, PLLA=0xB0, PLLU=0xC0, PLLD=0xD0,
   //          PLLX=0xE0, PLLE=0xE8, PLLD2=0x4B8, PLLREFE=0x4C4, PLLC2=0x4E8,
   //          PLLC3=0x4FC, PLLDP=0x590, PLLC4=0x5A4, PLLMB=0x5E8, PLLA1=0x6A4.
@@ -3329,9 +3381,6 @@ uint32_t clk_rst_read(EmuState *state, uint64_t addr) {
   // DP/RE all read disabled. Reporting everything as locked made a payload's
   // PLL page pure fiction.
   //
-  // The lock bit still has to follow an ENABLE the payload writes itself,
-  // otherwise a clock_enable_pll* poll loop would spin forever - so a written
-  // ENABLE always comes back with LOCK set.
   //   PLL       Mariko            Erista
   //   PLLC 0x80  down              down
   //   PLLM 0x90  down              ENABLED, not locked (DRAM runs off PLLP)
@@ -3349,18 +3398,18 @@ uint32_t clk_rst_read(EmuState *state, uint64_t addr) {
   if (offset == 0xE8 || offset == 0x4C4)
     return mmio_regs.get(addr);
   switch (offset) {
-  case 0x80: case 0xB0: case 0xE0: case 0x4B8: case 0x4E8: case 0x4FC:
-  case 0x590: case 0x5A4: case 0x6A4: {
-    // PLLC, PLLA, PLLX, PLLD2 (measured down on both), PLLC2, PLLC3,
-    // PLLDP, PLLC4 and PLLA1: locked once the payload enables them (bit
-    // 30). Bit 27 is LOCK or FREQ_LOCK on all of them; PLLA1 also has LOCK
-    // in 26, and PLLDP and PLLC4 FREQLOCK in 28 and a LOCK_OVERRIDE in 24
-    // (TRM 5.2). PLLC4 does not run in IDDQ (bit 18): bdk clears that,
-    // enables it for the eMMC's HS200/HS400 clock and waits for the lock
-    // with no timeout.
+  case 0x4E8: case 0x4FC: case 0x6A4: {
+    // PLLC2, PLLC3 and PLLA1 have LOCK at bit 26. Their adjacent MISC0
+    // and MISC1 registers hold RESET and IDDQ, which both inhibit lock.
+    uint32_t w = mmio_regs.get(addr, car_trm_reset(offset)) & ~(1u << 26);
+    bool reset = mmio_regs.get(addr + 4, car_trm_reset(offset + 4)) & (1u << 30);
+    bool iddq = mmio_regs.get(addr + 8, car_trm_reset(offset + 8)) & (1u << 27);
+    return (w & (1u << 30)) && !reset && !iddq ? w | (1u << 26) : w;
+  }
+  case 0x80: case 0xB0: case 0xE0: case 0x4B8: case 0x590: case 0x5A4: {
+    // Display PLLDP and EMC PLLC4 also have FREQLOCK in bit 28 and a
+    // LOCK_OVERRIDE in bit 24. Hekate needs PLLC4 out of IDDQ for eMMC.
     uint32_t lock = 1u << 27;
-    if (offset == 0x6A4)
-      lock |= 1u << 26;
     if (offset == 0x590 || offset == 0x5A4)
       lock |= 1u << 28;
     uint32_t w = mmio_regs.get(addr) & ~lock;
@@ -3386,8 +3435,13 @@ uint32_t clk_rst_read(EmuState *state, uint64_t addr) {
   }
   case 0xA0: // PLLP_BASE - same value on both
     return 0x48115408u;
-  case 0xD0: // PLLD_BASE - up on both
-    return (1u << 30) | (1u << 27);
+  case 0xD0: { // PLLD is already enabled at RCM entry.
+    // Preserve M/N/P on rate changes so the guest can derive the DSI pixel
+    // rate. LOCK itself is read-only and follows enable and MISC0.IDDQ.
+    uint32_t w = mmio_regs.get(addr, car_trm_reset(offset) | (1u << 30)) & ~(1u << 27);
+    bool iddq = mmio_regs.get(CLK_RST_BASE + 0xDC, car_trm_reset(0xDC)) & (1u << 20);
+    return (w & (1u << 30)) && !iddq ? w | (1u << 27) : w;
+  }
   case 0x5E8: { // PLLMB_BASE (TRM 5.2.230), reset 0x00002A02: down
     // Minerva moves the EMC onto PLLMB for a DRAM frequency change and
     // spins on PLLMB_LOCK after enabling it. LOCK and FREQ_LOCK (bits 27,
@@ -3875,20 +3929,49 @@ uint32_t dsi_read(EmuState *state, uint64_t addr) {
     if (g_dsi_rx_pos < g_dsi_rx_count)
       return g_dsi_rx_fifo[g_dsi_rx_pos++];
     return 0;
-  case DSI_HOST_CONTROL: return 0; // IMM_BTA always clear (we ack instantly)
+  case DSI_HOST_CONTROL: return mmio_regs.get(addr) & ~(1u << 3);
   case DSI_TRIGGER:      return 0; // trigger always clear
-  default:               return 0;
+  default:               return mmio_regs.get(addr);
   }
   (void)state;
 }
 
 void dsi_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t offset = (uint32_t)(addr - DSI_BASE);
-  if (offset == DSI_WR_DATA && (val & 0xFF) == MIPI_DSI_DCS_READ) {
+  if (offset == 0) { // INCR_SYNCPT. Host transmissions finish synchronously.
+    if (((val >> 8) & 0xFF) <= 1)
+      sync_increment(val & 0xFF); // immediate or operation done
+  } else if (offset == DSI_WR_DATA && (val & 0xFF) == MIPI_DSI_DCS_READ) {
     g_dsi_pending_dcs_cmd = (val >> 8) & 0xFF;
   } else if (offset == DSI_HOST_CONTROL && (val & (1u << 3))) {
     dsi_prepare_response(state);
   }
+}
+
+// Analog calibration completes on STARTCAL. Only the selected data lanes
+// report completion. The result and aggregate DONE bit remain until W1C.
+static bool mipi_cal_write(uint64_t addr, uint32_t val) {
+  constexpr uint64_t Status = MIPI_CAL_BASE + 0x08;
+  if (addr == Status || addr == Status + 4) {
+    mmio_regs[addr] &= ~val;
+    return true;
+  }
+  if (addr != MIPI_CAL_BASE)
+    return false;
+  mmio_regs[addr] = val & ~1u;
+  if (val & 1) {
+    constexpr uint32_t Select = 1u << 21;
+    uint32_t done = 0;
+    for (unsigned i = 0; i < 6; ++i)
+      if (mmio_regs.get(MIPI_CAL_BASE + 0x14 + 4 * i) & Select)
+        done |= 1u << (20 + i);
+    for (unsigned i = 0; i < 4; ++i)
+      if (mmio_regs.get(MIPI_CAL_BASE + 0x38 + 4 * i) & Select)
+        done |= 1u << (28 + i);
+    if (done)
+      mmio_regs[Status] |= done | (1u << 16);
+  }
+  return true;
 }
 
 // ==================== SE (Security Engine) ====================
@@ -4683,10 +4766,16 @@ uint32_t mmio_bus_read(EmuState *state, uint64_t address, unsigned size) {
   // host1x syncpoints: the heads' per-frame increments are brought up to
   // date before a read, so a payload timing frames inside one BPMP batch
   // (a paced TIMERUS wait) sees them.
-  if (address >= HOST1X_BASE + 0x3080 && address < HOST1X_BASE + 0x3080 + 0x300) {
+  if (address >= SyncCount && address < SyncCount + 4 * Syncpoints) {
     display_tick(state);
     return mmio_regs.get(address);
   }
+  if (address >= SyncStatus && address < SyncStatus + 4 * SyncBanks)
+    return sync_status[(address - SyncStatus) / 4];
+  if (address >= SyncThreshold && address < SyncThreshold + 4 * Syncpoints)
+    return mmio_regs.get(address);
+  if (address >= MIPI_CAL_BASE && address < MIPI_CAL_BASE + MIPI_CAL_SIZE)
+    return mmio_regs.get(address);
   if (address >= ICTLR_BASE && address < ICTLR_BASE + ICTLR_SIZE)
     return state->bpmp_events.read_ictlr(address - ICTLR_BASE);
   if (address == EXCP_VEC_BASE + 0x218)
@@ -4898,12 +4987,16 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
   if (adsp_register(address))
     return adsp_write(state, uint32_t(address), size, val);
   if (address >= GPU_BASE && address < GPU_BASE + GPU_SIZE) {
-    gpu_write(state, uint32_t(address - GPU_BASE), size, val, [](unsigned id) {
-      if (id < 192)
-        ++mmio_regs[HOST1X_BASE + 0x3080 + 4 * id];
-    });
+    gpu_write(state, uint32_t(address - GPU_BASE), size, val,
+              [](unsigned id) { sync_increment(id); });
     return;
   }
+  if (address >= HOST1X_BASE && address < HOST1X_BASE + HOST1X_SIZE &&
+      sync_interrupt_write(address, val))
+    return;
+  if (address >= MIPI_CAL_BASE && address < MIPI_CAL_BASE + MIPI_CAL_SIZE &&
+      mipi_cal_write(address, val))
+    return;
   // BAR writes can cover the entire 4 MiB chip. The endpoint owns its
   // storage and enforces PCIe access checks, so skip the fallback cache.
   if (address >= PCIE_MEM_BASE && address < PCIE_MEM_BASE + PCIE_MEM_MODEL_SIZE) {
@@ -5261,6 +5354,9 @@ void mmio_soft_reset(EmuState *state, bool power_cycle, bool lp0) {
   usb_reset(state);
 
   mmio_regs.clear();
+  std::fill_n(sync_enabled, SyncBanks, 0);
+  std::fill_n(sync_status, SyncBanks, 0);
+  sync_update_irq();
   state->dma.reset();
   gpu_reset();
   for (auto &u : uart_ports)

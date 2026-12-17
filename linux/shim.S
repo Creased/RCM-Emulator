@@ -14,6 +14,12 @@
         .text
         .global _start
 _start:
+        /* The Tegra SMMU's global enable belongs to secure firmware.
+         * Linux installs per-device page tables after the handoff. */
+        ldr     x0, =0x70019010       /* MC_SMMU_CONFIG */
+        mov     w1, #1
+        str     w1, [x0]
+        dsb     sy
         mov     x0, #0x431             /* SCR_EL3: RW, RES1, NS */
         msr     scr_el3, x0
         msr     cptr_el3, xzr          /* FP/SIMD not trapped to EL3 */

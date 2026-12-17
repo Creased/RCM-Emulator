@@ -100,6 +100,9 @@ void _start(void) {
      * rate to budget display bandwidth before EMC scaling comes up. */
     REG(CAR + 0x19C) = 0x40188002;               /* CLK_SOURCE_EMC: PLLP / 2, 204 MHz */
     REG(CAR + 0x664) = 0x40000000;               /* CLK_SOURCE_EMC_DLL: PLLP */
+    /* Odin's built-in panel is handed over powered. The display driver's
+     * IRQ handler leaves status untouched while the partition is off. */
+    pwrgate_on(18);                              /* DIS, internal panel */
 
     i2c5_write(0x3C, 0x40, 0x1C);                /* MAX77620 AME_GPIO: GPIO5 plain */
     i2c5_write(0x3C, 0x3B, 0x09);                /* GPIO5: push-pull, out high */

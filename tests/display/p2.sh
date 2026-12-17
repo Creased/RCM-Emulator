@@ -34,6 +34,10 @@ run() {
 
 echo "display timing, diagnostics and guest-frame captures"
 run timing 1 --display-diagnostics
+grep -Fxq '[uartB] p2 PLL registers OK' timing/out.log || fail "display PLL registers"
+echo "  ok    PLLD divisor readback and PLLC2/3/A1 lock bits"
+grep -Fxq '[uartB] p2 DSI and host1x OK' timing/out.log || fail "DSI and host1x"
+echo "  ok    DSI calibration, completion and host1x threshold IRQ"
 for head in A B; do
     grep -Fxq "[uartB] p2 timing $head" timing/out.log || fail "missing head $head"
 done

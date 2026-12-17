@@ -94,6 +94,91 @@ static void vic_copy(void) {
 #endif
 
 #if SCENARIO == 1
+static void clocks(void) {
+    enum { CLK = 0x60006000, PLLD = 0xD0, PLLD_MISC = 0xDC };
+    const u32 enable = 1u << 30, lock = 1u << 27, cx_lock = 1u << 26;
+    u32 d = WORD(CLK + PLLD), misc = WORD(CLK + PLLD_MISC);
+    const u32 rate = (3u << 20) | (33u << 11) | 1u;
+    if ((d & (enable | lock)) != (enable | lock) || !(d & 0xFF))
+        finish("FAIL PLLD boot clock");
+    WORD(CLK + PLLD) = rate | lock;
+    if (WORD(CLK + PLLD) != rate)
+        finish("FAIL disabled PLLD locked");
+    WORD(CLK + PLLD_MISC) = misc | (1u << 20);
+    WORD(CLK + PLLD) = rate | enable;
+    if (WORD(CLK + PLLD) != (rate | enable))
+        finish("FAIL PLLD locked in IDDQ");
+    WORD(CLK + PLLD_MISC) = misc & ~(1u << 20);
+    if (WORD(CLK + PLLD) != (rate | enable | lock))
+        finish("FAIL PLLD rate or lock readback");
+    WORD(CLK + PLLD) = d;
+    WORD(CLK + PLLD_MISC) = misc;
+
+    const u32 bases[] = {0x4E8, 0x4FC, 0x6A4};
+    for (u32 i = 0; i < 3; ++i) {
+        u32 base = CLK + bases[i];
+        u32 freq = WORD(base), reset = WORD(base + 4), iddq = WORD(base + 8);
+        WORD(base) = freq | enable | cx_lock;
+        if (WORD(base) & cx_lock)
+            finish("FAIL PLL locked before reset release");
+        WORD(base + 4) = reset & ~enable;
+        if (WORD(base) & cx_lock)
+            finish("FAIL PLL locked in IDDQ");
+        WORD(base + 8) = iddq & ~lock;
+        if ((WORD(base) & (lock | cx_lock)) != cx_lock)
+            finish("FAIL PLLC2/3 or PLLA1 missing base LOCK");
+        WORD(base) = freq;
+        if (WORD(base) & cx_lock)
+            finish("FAIL disabled PLL still locked");
+        WORD(base + 4) = reset;
+        WORD(base + 8) = iddq;
+    }
+    log_line("p2 PLL registers OK");
+}
+
+static void dsi_and_syncpoints(void) {
+    enum { MIPI = 0x700E3000u, DSI = 0x54300000u, HOST = 0x50000000u };
+    WORD(MIPI + 0x38) = 1u << 21; /* DSIA selected. */
+    WORD(MIPI + 0x00) = 0x2A000001;
+    if (WORD(MIPI + 0x00) != 0x2A000000 || WORD(MIPI + 0x08) != ((1u << 28) | (1u << 16)))
+        finish("FAIL DSI pad calibration");
+    WORD(MIPI + 0x08) = 1u << 28;
+    if (WORD(MIPI + 0x08) != (1u << 16))
+        finish("FAIL DSI selective calibration acknowledgement");
+    WORD(MIPI + 0x08) = ~0u;
+    if (WORD(MIPI + 0x08))
+        finish("FAIL DSI stale calibration");
+
+    /* SPI 65 is ID 97 in GICD_ISPENDR3. Use counter 4 as Linux does. */
+    const u32 bit = 1u << 4, irq = 1u << 1;
+    u32 count = WORD(HOST + 0x3090);
+    WORD(HOST + 0x3490) = count + 2;
+    WORD(HOST + 0x3020) = bit;
+    WORD(DSI + 0x4C) = 2; /* host trigger */
+    WORD(DSI) = 0x104;    /* operation done */
+    if (WORD(HOST + 0x3090) != count + 1 || (WORD(0x5004120Cu) & irq))
+        finish("FAIL DSI completion advanced the wrong counter");
+    WORD(DSI) = 4;        /* immediate */
+    if (WORD(HOST + 0x3090) != count + 2 || WORD(HOST + 0x2F80) != bit ||
+        !(WORD(0x5004120Cu) & irq))
+        finish("FAIL missing host1x threshold interrupt");
+    WORD(HOST + 0x2F80) = bit;
+    if (WORD(HOST + 0x2F80) || (WORD(0x5004120Cu) & irq))
+        finish("FAIL host1x threshold acknowledgement");
+
+    WORD(HOST + 0x3000) = bit;
+    WORD(HOST + 0x3490) = count + 3;
+    WORD(DSI) = 4;
+    if (WORD(0x5004120Cu) & irq)
+        finish("FAIL masked host1x threshold");
+    WORD(HOST + 0x3020) = bit;
+    if (!(WORD(0x5004120Cu) & irq))
+        finish("FAIL host1x lost completion before enable");
+    WORD(HOST + 0x3000) = bit;
+    WORD(HOST + 0x2F80) = bit;
+    log_line("p2 DSI and host1x OK");
+}
+
 static void expect(volatile u32 *dc, u32 bits, const char *why) {
     if ((dc[STATUS] & BOTH) != bits)
         finish(why);
@@ -303,6 +388,10 @@ static void run(void) {
 
 __attribute__((section(".text.start"), noreturn))
 void _start(void) {
+#if SCENARIO == 1
+    clocks();
+    dsi_and_syncpoints();
+#endif
     run();
     finish("p2 done");
 }
