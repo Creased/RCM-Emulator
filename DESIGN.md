@@ -517,6 +517,16 @@ its power-on SVC mode, scripted input restarts and every button is released.
 
 ### I²C-attached chips (battery, charger, thermal, USB-PD, PMIC ID)
 
+I²C1, I²C4, I²C5 and I²C6 have separate [packet engines](t210/i2c_packet.h).
+They accept both BDK and Linux headers. The FIFO exposes up to eight words,
+and a flush clears the requested queue without losing the trigger fields.
+Requests reflect FIFO levels. Completion, NACK and bus-clear events latch
+until acknowledged. Writing the interrupt mask reevaluates the GIC line even
+if the packet completed before its interrupt was enabled. The four SPIs in
+controller order are 38, 120, 53 and 63. Buses 4 and 6 have no slaves and
+report a NACK without producing read data. This path handles PIO transfers.
+The ambient light and touchscreen controllers keep their own models.
+
 Modelled inline in `t210/mmio.cpp::i2c_read`. The bus is disambiguated by
 `bool on_i2c5 = (addr >= I2C5_BASE)`, which lets the same slave address
 serve different chips on different buses. The Synaptics RMI4 stub on I²C1

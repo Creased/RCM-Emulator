@@ -6,6 +6,7 @@
 #include "../display/sdl_display.h"
 #include "sdmmc.h"
 #include "i2c3.h"
+#include "i2c_packet.h"
 #include "memory_map.h"
 #include "bpmp.h"
 #include "ccplex.h"
@@ -979,38 +980,8 @@ static void max77620_regs_init(EmuState *state) {
   max77620_regs[0x03] = state ? state->pmic_cnfg1_32k.load() : 0xFC;
 }
 
-// ---- Packet-mode I2C (BM92T36 USB-PD on I2C_1 @ 0x18) ----
-// MAX17050/MAX77620/BQ24193 use the simple "normal" path (CMD_DATA1 reads).
-// BM92T36 uses Hekate's i2c_xfer_packet, which streams a multi-word header
-// through TX_FIFO and reads data back through RX_FIFO. This is a small FSM
-// that watches TX_FIFO writes, captures the slave/register/direction, and
-// pre-fills an RX buffer when a read header arrives.
-struct PacketState {
-    int      hdr_idx       = 0;   // 0 PROT, 1 size, 2 header, 3 payload
-    uint32_t tx_seen       = 0;   // payload bytes of this packet so far
-    uint8_t  dev_addr      = 0;
-    uint32_t payload_size  = 0;   // bytes
-    bool     is_read       = false;
-    uint8_t  reg_addr      = 0;   // captured from prior write phase
-    uint8_t  rx_buf[64]    = {0};
-    uint32_t rx_size       = 0;
-    uint32_t rx_pos        = 0;
-    uint8_t  tx_buf[64]    = {0};  // a write's payload, for chips that take
-                                   // whole messages (the BM92T36)
-};
-static PacketState pkt_i2c1;
-static PacketState pkt_i2c5;
-// I2C_INT_STATUS per controller (I2C1, I2C5): PACKET_XFER_COMPLETE (7) and
-// ALL_PACKETS_XFER_COMPLETE (6) latch when a packet finishes, NO_ACK (3)
-// when nobody answered; write 1 to clear. BUS_CLEAR_DONE (11) always reads
-// set, as before.
-static uint32_t i2c_int_latch[2];
-
-#define I2C_PACKET_PROT_I2C  (1u << 4)
-#define I2C_HEADER_READ      (1u << 19)
-
-// The BM92T36 itself is t210/dock.cpp; packet and normal-mode accesses
-// to I2C1 0x18 are routed there.
+// PIO controllers with a shared packet format and independent GIC lines.
+static I2cPacket pkt_i2c1(38), pkt_i2c4(120), pkt_i2c5(53), pkt_i2c6(63);
 
 // ==================== I2C_2: Rohm BH1730 ambient light sensor ============
 //
@@ -1068,35 +1039,12 @@ void i2c2_write(EmuState *state, uint64_t addr, uint32_t val) {
   }
 }
 
-// Forward decl: the "normal" (CMD_DATA1) register model, reused below so both
-// I2C transfer styles see identical device state.
-static uint32_t i2c_device_reg_read(EmuState *state, bool on_i2c5, uint8_t slave,
-                                    uint8_t reg);
-
-static void packet_populate_rx(EmuState *state, bool on_i2c5, PacketState &p) {
-    p.rx_pos  = 0;
-    p.rx_size = std::min((uint32_t)sizeof(p.rx_buf), p.payload_size);
-    memset(p.rx_buf, 0, sizeof(p.rx_buf));
-    if (!on_i2c5 && p.dev_addr == 0x18) {
-        bm92_read(state, p.reg_addr, p.rx_buf, p.rx_size);
-        return;
-    }
-    // Every other slave: serve packet-mode reads from the same register models
-    // the normal path uses. BDK's i2c_recv_buf_small() goes through
-    // i2c_xfer_packet, so a payload that reads the PMIC/charger/gauge that way
-    // used to get all-zeros here while the identical i2c_recv_byte() read
-    // returned real data.
-    for (uint32_t i = 0; i < p.rx_size; i++)
-        p.rx_buf[i] = (uint8_t)i2c_device_reg_read(state, on_i2c5, p.dev_addr,
-                                                   (uint8_t)(p.reg_addr + i));
-}
-
 uint32_t i2c_read(EmuState *state, uint64_t addr) {
   bool on_i2c5 = (addr >= I2C5_BASE);
   uint32_t base = on_i2c5 ? I2C5_BASE : I2C1_BASE;
   uint32_t offset = (uint32_t)(addr - base);
 
-  PacketState &pkt = on_i2c5 ? pkt_i2c5 : pkt_i2c1;
+  I2cPacket &pkt = on_i2c5 ? pkt_i2c5 : pkt_i2c1;
 
   switch (offset) {
   case 0x00:          // I2C_CNFG — read back what was written (see note at decl)
@@ -1114,29 +1062,9 @@ uint32_t i2c_read(EmuState *state, uint64_t addr) {
                : I2C_STATUS_NOACK;
   case 0x8C:          // I2C_CONFIG_LOAD
     return 0;         // MSTR_CONFIG_LOAD (bit 0) cleared = load complete
-  case 0x68:          // I2C_INT_STATUS
-    return i2c_int_latch[on_i2c5 ? 1 : 0] | (1 << 11);
-  case 0x54: {        // I2C_RX_FIFO  (packet-mode receive)
-    uint32_t word = 0;
-    uint32_t n = std::min((uint32_t)4, pkt.rx_size - pkt.rx_pos);
-    for (uint32_t i = 0; i < n; i++) {
-      word |= (uint32_t)pkt.rx_buf[pkt.rx_pos++] << (i * 8);
-    }
-    return word;
-  }
-  case 0x58:          // I2C_PACKET_TRANSFER_STATUS
-    // Hekate waits for ((status >> 4) & 0xFFF) == size-1 after each phase.
-    // Return the last-captured payload size shifted; phase always completes
-    // synchronously in our emulator.
-    return (pkt.payload_size ? (pkt.payload_size - 1) : 0) << 4;
-  case 0x60: {        // I2C_FIFO_STATUS
-    // Bits[3:0] = RX_FIFO_FULL_CNT (entries available, each entry = 4 bytes).
-    if (pkt.rx_size > pkt.rx_pos) {
-      uint32_t words = (pkt.rx_size - pkt.rx_pos + 3) / 4;
-      return words & 0xF;
-    }
-    return 0;
-  }
+  case 0x54: case 0x58: case 0x5C: case 0x60: case 0x64: case 0x68:
+  case 0x70: case 0x84: case 0x88:
+    return pkt.read(offset);
   case 0x10:          // I2C_CMD_DATA2 (bytes 4-7): only the PD controller fills it
     if (!on_i2c5 && i2c_slave_addr == 0x18)
       return bm92_normal_rx[4] | bm92_normal_rx[5] << 8 | bm92_normal_rx[6] << 16 |
@@ -1478,7 +1406,7 @@ void i2c_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t base = on_i2c5 ? I2C5_BASE : I2C1_BASE;
   uint32_t offset = (uint32_t)(addr - base);
 
-  PacketState &pkt = on_i2c5 ? pkt_i2c5 : pkt_i2c1;
+  I2cPacket &pkt = on_i2c5 ? pkt_i2c5 : pkt_i2c1;
 
   switch (offset) {
   case 0x00: { // I2C_CNFG — this is where a normal-mode transfer actually runs.
@@ -1574,73 +1502,29 @@ void i2c_write(EmuState *state, uint64_t addr, uint32_t val) {
       }
     }
     break;
-  case 0x50: {        // I2C_TX_FIFO  (packet-mode dispatch)
-    // The word stream bdk's _i2c_send_packet / i2c_xfer_packet push:
-    //   PROT_I2C, size-1, header (addr << 1 | READ/REP_START...), then the
-    //   payload packed four bytes to a word, little-endian.
-    // A combined write+read sends its second packet straight after the
-    // first, with no FIFO flush, so a packet ends when its payload has been
-    // seen. The PROT marker is only looked for at a packet boundary: as a
-    // data word, 0x10 is just a register number or a length.
-    switch (pkt.hdr_idx) {
-    case 0:
-      if (val == I2C_PACKET_PROT_I2C)
-        pkt.hdr_idx = 1;
+  case 0x50: {
+    if (!pkt.push(val))
       break;
-    case 1:
-      pkt.payload_size = (val & 0xFFF) + 1;
-      pkt.hdr_idx = 2;
-      break;
-    case 2:
-      pkt.dev_addr = (val >> 1) & 0x7F;
-      pkt.is_read  = (val & I2C_HEADER_READ) != 0;
-      i2c_slave_addr = pkt.dev_addr; // mirror for any cross-path lookups
-      pkt.tx_seen = 0;
-      if (pkt.is_read) {
-        packet_populate_rx(state, on_i2c5, pkt);
-        pkt.hdr_idx = 0;
-        i2c_int_latch[on_i2c5 ? 1 : 0] |= (1u << 7) | (1u << 6) |
-            (i2c_slave_present(state, on_i2c5, pkt.dev_addr) ? 0 : (1u << 3));
-      } else {
-        pkt.hdr_idx = 3;
-      }
-      break;
-    default:
-      for (int k = 0; k < 4 && pkt.tx_seen < pkt.payload_size; k++) {
-        uint8_t b = (uint8_t)(val >> (8 * k));
-        if (pkt.tx_seen < sizeof(pkt.tx_buf))
-          pkt.tx_buf[pkt.tx_seen] = b;
-        if (pkt.tx_seen == 0)
-          pkt.reg_addr = b;   // first payload byte: the register address
-        else
-          i2c_packet_reg_write(state, on_i2c5, pkt.dev_addr,
-                               (uint8_t)(pkt.reg_addr + pkt.tx_seen - 1), b);
-        pkt.tx_seen++;
-      }
-      if (pkt.tx_seen >= pkt.payload_size) {
-        pkt.hdr_idx = 0;
-        i2c_int_latch[on_i2c5 ? 1 : 0] |= (1u << 7) | (1u << 6) |
-            (i2c_slave_present(state, on_i2c5, pkt.dev_addr) ? 0 : (1u << 3));
-        if (!on_i2c5 && pkt.dev_addr == 0x18 && pkt.payload_size >= 2 &&
-            i2c_slave_present(state, false, 0x18))
-          bm92_write(state, pkt.tx_buf,
-                     std::min<uint32_t>(pkt.payload_size, sizeof(pkt.tx_buf)));
-      }
-      break;
+    i2c_slave_addr = pkt.slave;
+    bool ack = i2c_slave_present(state, on_i2c5, pkt.slave);
+    if (ack && pkt.reading) {
+      if (!on_i2c5 && pkt.slave == 0x18)
+        bm92_read(state, pkt.reg, pkt.rx, pkt.size);
+      else
+        for (uint32_t i = 0; i < pkt.size; ++i)
+          pkt.rx[i] = i2c_device_reg_read(state, on_i2c5, pkt.slave, uint8_t(pkt.reg + i));
+    } else if (ack) {
+      pkt.reg = pkt.tx[0];
+      if (!on_i2c5 && pkt.slave == 0x18)
+        bm92_write(state, pkt.tx, pkt.size);
+      else
+        for (uint32_t i = 1; i < pkt.size; ++i)
+          i2c_packet_reg_write(state, on_i2c5, pkt.slave, uint8_t(pkt.reg + i - 1), pkt.tx[i]);
     }
+    pkt.finish(ack);
     break;
   }
-  case 0x68:          // I2C_INT_STATUS: write 1 to clear
-    i2c_int_latch[on_i2c5 ? 1 : 0] &= ~val;
-    break;
-  case 0x5C:          // I2C_FIFO_CONTROL — TX/RX flush at the start of each xfer
-    if (val & 0x3) {
-      pkt.hdr_idx = 0;
-      pkt.rx_size = 0;
-      pkt.rx_pos  = 0;
-      // reg_addr intentionally preserved across the write→read transition
-    }
-    break;
+  default: pkt.write(offset, val); break;
   }
 }
 
@@ -3595,6 +3479,12 @@ void clk_rst_write(EmuState *state, uint64_t addr, uint32_t val) {
   // The PCIe root complex depends on PLLE, PLLREFE and the PCIE/AFI/
   // PCIEXCLK/UPHY/padctl reset+enable bits, so it shadows the same writes.
   pcie_car_write(state, offset, val);
+  // Direct reset bank writes and SET strobes both assert reset. CLR simply
+  // releases it. The external chips retain their register contents.
+  if ((offset == 0x004 || offset == 0x300) && (val & (1u << 12))) pkt_i2c1.reset();
+  if ((offset == 0x008 || offset == 0x308) && (val & (1u << 15))) pkt_i2c5.reset();
+  if ((offset == 0x358 || offset == 0x430) && (val & (1u << 7)))  pkt_i2c4.reset();
+  if ((offset == 0x28C || offset == 0x290) && (val & (1u << 6)))  pkt_i2c6.reset();
   if (offset >= 0x298 && offset <= 0x2AC) {
     constexpr uint32_t adsp = 1u << 7;
     adsp_set_lines(state, clk_rst_read(state, CLK_RST_BASE + 0x298) & adsp,
@@ -4732,6 +4622,9 @@ static uint32_t i2c_empty_bus_read(uint64_t address) {
   case 0x00: return mmio_regs.get(address) & ~(1u << 9);
   case 0x1C: return I2C_STATUS_NOACK;
   case 0x8C: return 0;   // CONFIG_LOAD self-clears
+  case 0x54: case 0x58: case 0x5C: case 0x60: case 0x64: case 0x68:
+  case 0x70: case 0x84: case 0x88:
+    return (address < I2C6_BASE ? pkt_i2c4 : pkt_i2c6).read(address & 0xff);
   default:   return mmio_regs.get(address);
   }
 }
@@ -5022,6 +4915,15 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
     i2c_write(state, address, val);
   } else if (address >= I2C5_BASE && address < I2C5_BASE + I2C_CTRL_SIZE) {
     i2c_write(state, address, val);
+  } else if ((address >= I2C4_BASE && address < I2C4_BASE + I2C_CTRL_SIZE) ||
+             (address >= I2C6_BASE && address < I2C6_BASE + I2C_CTRL_SIZE)) {
+    I2cPacket &pkt = address < I2C6_BASE ? pkt_i2c4 : pkt_i2c6;
+    if ((address & 0xff) == 0x50) {
+      if (pkt.push(val))
+        pkt.finish(false);  // the controller exists, the slave does not
+    } else {
+      pkt.write(address & 0xff, val);
+    }
   } else if (address >= DISPLAY_A_BASE &&
              address < DISPLAY_B_BASE + DISPLAY_SIZE) {
     display_write(state, address, val);
@@ -5314,8 +5216,10 @@ void mmio_soft_reset(EmuState *state, bool power_cycle, bool lp0) {
   i2c_slave_addr = i2c_reg_addr = 0;
   i2c_cmd_data1 = 0;
   i2c_cnfg_reg[0] = i2c_cnfg_reg[1] = 0;
-  pkt_i2c1 = PacketState();
-  pkt_i2c5 = PacketState();
+  pkt_i2c1.reset();
+  pkt_i2c4.reset();
+  pkt_i2c5.reset();
+  pkt_i2c6.reset();
   i2c2_slave = i2c2_reg = 0;
   i2c2_cnfg = 0;
   if (power_cycle) {

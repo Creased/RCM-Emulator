@@ -86,6 +86,7 @@ jobs:
             tests/lp0/out_*.log
             tests/smp/out_*.log
             tests/adsp/out.log
+            tests/i2c/out.log
             tests/wifi/out_*.log
             tests/se/out.log
             tests/usb/out_*.log
