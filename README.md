@@ -356,12 +356,48 @@ unmodelled page of the peripheral band mapped as plain registers on first
 access. The clock controller's registers read their TRM reset values until
 written ([t210/car_reset.h](t210/car_reset.h)), since the kernel's clock
 driver walks hundreds of them. `RCM_EMU_CPU0_PROFILE=1` prints where CPU0 is
-once a second of real time, to tell a hung kernel from a slow one. The
-console comes out on UART-B. The L4T 4.9.140 test image now initializes
-I²C, USB and both display controllers. The BPMP handoff selects a 204 MHz
-EMC clock, which Linux uses to budget display bandwidth. Without an
+once a second of real time, to tell a hung kernel from a slow one.
+The BPMP handoff selects a 204 MHz EMC clock for display bandwidth.
+The device tree assigns UART-B to the 8250 driver as `ttyS1`. This lets
+Linux release the early console before freeing its initialization code.
+The right Joy-Con normally uses those pins, so leave it detached. Without an
 initramfs, the local test kernel's no-root patch parks PID 1 after init.
 An unmodified kernel needs a root filesystem or an initramfs.
+
+### Linux userspace and multicore boot
+
+The [Linux smoke test](tests/linux/run.sh) takes a local arm64 kernel
+`Image` and the original Odin DTB. It requires Unicorn 2.1 with CPU MMU
+support (tested with 2.1.3), both cross compilers, Python 3, `dtc` and
+`fdtput`. These external kernel files are optional for `make test`.
+
+```sh
+sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb 2g
+sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb 4g
+sh tests/linux/run.sh ./rcm_emu Image tegra210-odin.dtb smp
+```
+
+`2g` and `4g` use one A57. `smp` uses four A57s and 4 GiB. Each run checks
+the memory size and CPU count Linux reports. A small static [PID 1](tests/linux/init.c)
+runs `uname` and `cat /etc/issue` from `/etc/rc`, then accepts `help` through
+`/dev/console`. The test stops after receiving the reply on UART-B. See
+`tests/linux/out_*.log` for the boot logs.
+
+For a live console, build the same initramfs and open the UART window
+with `C`. Select UART-B and send `help` followed by a carriage return.
+
+```sh
+sh linux/build.sh
+sh tests/linux/build.sh
+sh linux/mkdtb.sh tegra210-odin.dtb linux/odin-smp.dtb tests/linux/initramfs.cpio smp
+./rcm_emu linux/boot.bin --oem erista --dock nintendo --dram 4G --joycon none \
+    --load Image@0x80080000 --load linux/odin-smp.dtb@0x83000000 \
+    --load tests/linux/initramfs.cpio@0x88000000
+```
+
+This exercises a serial shell with built-in commands. L4T 4.9.140 still
+reports display clock, touchscreen calibration and audio codec warnings.
+The test does not cover a graphical desktop or a distribution root filesystem.
 
 ### AArch64 exception delivery
 

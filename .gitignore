@@ -50,3 +50,4 @@ backup/
 build-hwtest/
 imgui.ini
 rcm_emu.ini
+tests/linux/*.cpio
