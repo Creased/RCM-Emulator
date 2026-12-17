@@ -204,7 +204,8 @@ playback entirely, which is what CI uses since a runner has no sound device.
 
 ## Device DMA and the Tegra SMMU
 
-XUSB, SD, eMMC and PCIe use physical addresses after reset. A guest can enable
+XUSB, SD, eMMC, PCIe, VIC and display use physical addresses after reset.
+A guest can enable
 the Tegra system MMU through the [memory controller](DESIGN.md#device-dma-and-the-tegra-smmu)
 to give each device its own address space. Unicorn continues to run the BPMP
 and CPU0 with their existing memory maps. USB2 uses checked physical DMA.
@@ -213,6 +214,9 @@ On a rejected request, look for `[dma]` in the log. The guest can read the
 client, direction and fault address from `MC_ERR_STATUS` and `MC_ERR_ADR`.
 XUSB leaves the transfer pending. SDMMC reports a data or descriptor error.
 The Wi-Fi driver can repair the mapping and ring the doorbell again.
+VIC leaves the target untouched on a failed transfer. A scanout fault hides
+the affected window until the guest fixes the mapping. The memory controller
+can signal faults through GIC interrupt 109.
 
 ## Offline BCM4356 Wi-Fi
 
@@ -340,7 +344,7 @@ make test-dma                               # DMA bus, translated SDMMC and the 
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
 make test-storage                           # Host block image tests and SDMMC guest on disposable media
-make test-display                           # Just the display guests and host timing/color tests
+make test-display                           # Scanout, timing, color and translated VIC/DC frames
 tests/hwtest/build.sh build-hwtest          # build hwtest-rcm (+ gcc-aarch64-linux-gnu)
 tests/hwtest/run.sh ./rcm_emu build-hwtest/hwtest-rcm/build/hwtest.bin
 ```

@@ -132,6 +132,9 @@ Read and write refer to the device's access to RAM.
 | Client | ASID register | Read ID | Write ID |
 |---|---|---|---|
 | AFI (PCIe) | 0x238 | 14 | 49 |
+| DC-A windows A, B, C, D | 0x240 | 1, 3, 5, 115 | — |
+| DC-B windows A, B, C | 0x244 | 2, 4, 6 | — |
+| VIC | 0x284 | 108 | 109 |
 | XUSB device | 0x28C | 76 | 77 |
 | SDMMC1 | 0xA94 | 96 | 100 |
 | SDMMC4 | 0xAA0 | 99 | 103 |
@@ -142,21 +145,32 @@ in the client register. Program a directory via `PTB_ASID` (0x01C) and
 the directory. A directory entry selects a 4 MiB section or, with bit 28
 set, a table of 4 KiB pages indexed by bits 21–12. Bits 31, 30 and 29
 grant read, write and nonsecure access at each level. The modeled devices
-issue nonsecure requests. Walks are uncached, so edits take effect immediately
-and TLB/PTC flush writes require no work. See the Tegra X1 TRM, chapter 18,
+issue nonsecure requests. Caches start disabled. Set the low six bits of
+`TLB_CONFIG` (0x014) to the active line count (up to 48) and bit 29 of
+`PTC_CONFIG` (0x018) to cache 64-byte page table blocks. After changing a
+mapping, flush the page table cache at 0x034 and then the TLB at 0x030.
+Writing zero to each invalidates all entries. Targeted flushes can select a
+physical table block or limit translation invalidation by ASID, 4 MiB section
+or 16 KiB group. See the Tegra X1 TRM, chapter 18,
 and the [tegra_slopemu MC model](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/axi/mc/mc.c#L1932-L2044).
 
 The guest polls `MC_INTSTATUS` (0x000). Bit 10 signals an invalid translation
 with the failing device address. Bit 6 signals an unbacked physical address.
 `MC_ERR_STATUS` (0x008) and `MC_ERR_ADR` (0x00C) capture the first error
-until the guest writes one to its status bit. The mask is stored. MC interrupt
-delivery to the CPU is outside this model.
+until the guest writes one to its status bit. A pending bit enabled in
+`MC_INTMASK` (0x004) asserts GIC SPI 77 (ID 109). Clearing or masking
+the last active source lowers the line.
 
 `writev` resolves every span before copying. XUSB submits OUT data, the
 context cursor and the event together. If a mapping fails, the guest can
 repair it and retry the pending transfer. The BCM4356 uses the AFI client
-for every host buffer, descriptor and host index. VIC and display still use
-their existing direct RAM views.
+for every host buffer, descriptor and host index. VIC resolves its config,
+source and destination pages before modifying output. A failed explicit
+config load requires another load. A write-only output needs no readback.
+Each display head shares an ASID register across windows, with independent
+translation enables. A missing page suppresses the affected window for that
+frame. Scanout with translation runs at guest frame boundaries so headless
+execution and visible rendering raise the same faults.
 
 ### BCM4356 Wi-Fi
 

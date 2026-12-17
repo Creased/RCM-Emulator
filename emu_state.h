@@ -196,6 +196,7 @@ constexpr uint32_t START_ADDR   = 0x100; // DC_WINBUF_START_ADDR
 constexpr uint32_t ADDR_H_OFF   = 0x106; // DC_WINBUF_ADDR_H_OFFSET (bytes)
 constexpr uint32_t ADDR_V_OFF   = 0x108; // DC_WINBUF_ADDR_V_OFFSET (lines)
 constexpr uint32_t SURFACE_KIND = 0x10B; // DC_WINBUF_SURFACE_KIND
+constexpr uint32_t START_ADDR_HI = 0x10D; // DC_WINBUF_START_ADDR_HI
 
 // WIN_OPTIONS bits.
 constexpr uint32_t H_DIRECTION = 1u << 0;

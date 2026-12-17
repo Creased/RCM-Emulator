@@ -76,6 +76,7 @@ jobs:
             tests/kernelcpu/out*.log
             tests/mmufault/out_*.log
             tests/display/out_p2.log
+            tests/display/out_smmu.log
             tests/joycon/out.log
             tests/storage/out.log
             tests/bpmp/out.log

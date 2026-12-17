@@ -3,6 +3,7 @@
 #include "trace.h"
 #include "../emu_state.h"
 #include "../input_script.h"
+#include "../display/sdl_display.h"
 #include "sdmmc.h"
 #include "i2c3.h"
 #include "memory_map.h"
@@ -1758,11 +1759,13 @@ void display_tick(EmuState *s) {
   }
   dc_schedule(s);
   if (!s->display_frame) return;
-  // A continuous head can render lazily at host refresh unless a snapshot
-  // is due. Non-continuous scanout must hold its pixels until retriggered.
+  // Translated scanout can fault at the guest frame boundary, including in
+  // headless mode. Physical continuous heads can render lazily at host refresh.
   for (unsigned id = 0; id < 2; ++id) {
     uint64_t count = id == 0 ? s->snap_paths.size() : 0;
-    if (s->dc[id].timing.mode() == 2 && !count) count = 1;
+    if (!count && elapsed[id] &&
+        (s->dc[id].timing.mode() == 2 || sdl_display_translated(s, id)))
+      count = 1;
     for (uint64_t n = 0; n < std::min(count, elapsed[id]); ++n)
       s->display_frame(s, id);
   }
@@ -1806,9 +1809,10 @@ static void dc_log_window(char head, int w, const uint32_t *r) {
   }
   static const char *const kKind[4] = {"pitch", "tiled", "block", "?"};
   uint32_t kind = r[dcwin::SURFACE_KIND];
-  printf("[display] window %c%s: %ux%u @ 0x%08X, %s", 'A' + w, hn,
+  printf("[display] window %c%s: %ux%u @ 0x%08llX, %s", 'A' + w, hn,
          r[dcwin::SIZE] & 0x1FFF, (r[dcwin::SIZE] >> 16) & 0x1FFF,
-         r[dcwin::START_ADDR], kKind[kind & 3]);
+         ((r[dcwin::START_ADDR_HI] & 3ULL) << 32) | r[dcwin::START_ADDR],
+         kKind[kind & 3]);
   if ((kind & 3) == 2)
     printf(" (%u-GOB blocks)", 1u << ((kind >> 4) & 7));
   printf(", stride %u, depth 0x%X, options 0x%X\n",
@@ -1886,7 +1890,7 @@ void display_write(EmuState *state, uint64_t addr, uint32_t val) {
       const uint32_t *asm_ = h.win[w];
       static const uint32_t kShown[] = {
           dcwin::OPTIONS, dcwin::COLOR_DEPTH, dcwin::SIZE, dcwin::LINE_STRIDE,
-          dcwin::START_ADDR, dcwin::SURFACE_KIND};
+          dcwin::START_ADDR, dcwin::START_ADDR_HI, dcwin::SURFACE_KIND};
       bool changed = !*h.programmed;
       for (uint32_t r : kShown)
         changed |= act[r] != asm_[r];
@@ -3956,7 +3960,8 @@ struct VicRegs {
   uint64_t sfc[8] = {};     // slot n luma surface
   uint64_t target = 0;      // output surface
   uint64_t config[0x610 / 8] = {};
-  bool loaded = false;
+  bool loaded = false, load_failed = false;
+  bool cfg_set = false, sfc_set[8] = {};
   bool warned_missing = false, warned_invalid = false;
 };
 static VicRegs vic;
@@ -3978,16 +3983,36 @@ static uint32_t vic_bpp(uint32_t fmt) {
   return 0;
 }
 
-// A host pointer to [addr, addr + len) of emulated DRAM, or null.
-static uint8_t *vic_dram(EmuState *state, uint64_t addr, uint64_t len) {
-  if (!state->dram_low_ptr || addr < DRAM_BASE ||
-      addr + len > DRAM_BASE + DRAM_WINDOW_SIZE)
-    return nullptr;
-  return state->dram_low_ptr + (addr - DRAM_BASE);
-}
+// Resolve all pages before the first output write. A target may be write-only,
+// so copying an entire destination into a temporary buffer is not an option.
+// The VIC programs 256-byte bases and 1, 2 or 4 byte aligned pixels. A single
+// pixel therefore always fits within its page, including block-linear layouts.
+struct VicSurface {
+  std::vector<uint8_t *> pages;
+  uint8_t *linear = nullptr;
+  size_t first = 0;
+
+  bool map(EmuState *state, uint64_t addr, size_t length, bool write) {
+    auto &dma = state->dma;
+    if (!dma.translated(DmaClient::Vic, write) && addr >= DRAM_BASE &&
+        addr + length <= DRAM_BASE + DRAM_WINDOW_SIZE && state->dram_low_ptr) {
+      linear = state->dram_low_ptr + (addr - DRAM_BASE);
+      return true;
+    }
+    first = addr & 4095;
+    return dma.map_pages(DmaClient::Vic, addr, length, write, pages);
+  }
+
+  uint8_t *pixel(size_t offset) const {
+    if (linear)
+      return linear + offset;
+    offset += first;
+    return pages[offset >> 12] + (offset & 4095);
+  }
+};
 
 static bool vic_load_config(EmuState *state) {
-  if (vic.cfg && uc_mem_read(state->uc, vic.cfg, vic.config, sizeof(vic.config)) == UC_ERR_OK)
+  if (vic.cfg_set && state->dma.read(DmaClient::Vic, vic.cfg, vic.config, sizeof(vic.config)))
     return true;
   if (state->display_diagnostics && !vic.warned_invalid) {
     fprintf(stderr, "[vic] configuration unavailable at 0x%08llX\n",
@@ -3998,6 +4023,9 @@ static bool vic_load_config(EmuState *state) {
 }
 
 static void vic_compose(EmuState *state) {
+  // After an explicit load faults, only a new load can make the config valid.
+  if (vic.load_failed)
+    return;
   if (!vic.loaded) {
     if (state->display_diagnostics && !vic.warned_missing) {
       fprintf(stderr, "[vic] compose before configuration load\n");
@@ -4039,9 +4067,13 @@ static void vic_compose(EmuState *state) {
   uint32_t out_pitch = out_w * bpp, out_gobs = (out_pitch + 63) / 64;
   uint64_t out_len = okind ? bl_size(out_gobs, ogob, out_h)
                            : (uint64_t)out_pitch * out_h;
-  uint8_t *dst = vic_dram(state, vic.target, out_len);
-  if (!dst)
-    return log_once("target outside DRAM");
+  struct Source : VicSurface {
+    uint32_t width, height, pitch, gobs, gob_height;
+    bool tiled;
+  } sources[8];
+  VicSurface dst;
+  if (!dst.map(state, vic.target, out_len, true))
+    return log_once("target DMA failed");
   if (tr >= ow)
     tr = ow - 1;
   if (tb >= oh)
@@ -4049,22 +4081,32 @@ static void vic_compose(EmuState *state) {
 
   for (int n = 0; n < 8; n++) {
     const uint64_t *sl = &c[(0x90 + n * 0xB0) / 8];
-    if (!(sl[0] & 1) || !vic.sfc[n])
+    if (!(sl[0] & 1) || !vic.sfc_set[n])
       continue;
     uint32_t sfmt = bits(sl[8], 0, 7), skind = bits(sl[8], 11, 4);
-    uint32_t sgob = 1u << std::min(bits(sl[8], 15, 4), 5u);
-    uint32_t sw = bits(sl[8], 32, 14) + 1, sh = bits(sl[8], 46, 14) + 1;
     if (skind > 1 || vic_bpp(sfmt) != bpp) {
       log_once("slot surface layout not modelled, or not the output's size "
                "of pixel");
       continue;
     }
-    uint32_t src_pitch = sw * bpp, src_gobs = (src_pitch + 63) / 64;
-    const uint8_t *src = vic_dram(state, vic.sfc[n],
-                                  skind ? bl_size(src_gobs, sgob, sh)
-                                        : (uint64_t)src_pitch * sh);
-    if (!src)
+    auto &src = sources[n];
+    src.tiled = skind != 0;
+    src.gob_height = 1u << std::min(bits(sl[8], 15, 4), 5u);
+    src.width = bits(sl[8], 32, 14) + 1;
+    src.height = bits(sl[8], 46, 14) + 1;
+    src.pitch = src.width * bpp;
+    src.gobs = (src.pitch + 63) / 64;
+    size_t length = src.tiled ? bl_size(src.gobs, src.gob_height, src.height)
+                              : (size_t)src.pitch * src.height;
+    if (!src.map(state, vic.sfc[n], length, false))
+      return log_once("slot DMA failed");
+  }
+
+  for (int n = 0; n < 8; n++) {
+    const auto &src = sources[n];
+    if (!src.linear && src.pages.empty())
       continue;
+    const uint64_t *sl = &c[(0x90 + n * 0xB0) / 8];
     uint32_t sl_l = bits(sl[4], 16, 14), sl_r = bits(sl[4], 48, 14);
     uint32_t sl_t = bits(sl[5], 16, 14), sl_b = bits(sl[5], 48, 14);
     uint32_t dl = bits(sl[6], 0, 14), dr = bits(sl[6], 16, 14);
@@ -4085,20 +4127,20 @@ static void vic_compose(EmuState *state) {
     for (uint32_t ty = y0; ty <= y1; ty++) {
       uint32_t sy = sl_t + (uint32_t)((uint64_t)(ty - dt) * (sl_b - sl_t + 1) /
                                       (db - dt + 1));
-      if (sy >= sh)
+      if (sy >= src.height)
         continue;
       uint32_t fy = flip_y ? oh - 1 - ty : ty;
       for (uint32_t tx = x0; tx <= x1; tx++) {
         uint32_t sx = sxs[tx - x0];
-        if (sx >= sw)
+        if (sx >= src.width)
           continue;
         uint32_t fx = flip_x ? ow - 1 - tx : tx;
         uint32_t col = transpose ? fy : fx, row = transpose ? fx : fy;
         uint64_t o = okind ? bl_offset(col * bpp, row, out_gobs, ogob)
                            : (uint64_t)row * out_pitch + (uint64_t)col * bpp;
-        uint64_t i = skind ? bl_offset(sx * bpp, sy, src_gobs, sgob)
-                           : (uint64_t)sy * src_pitch + (uint64_t)sx * bpp;
-        memcpy(dst + o, src + i, bpp);
+        size_t i = src.tiled ? bl_offset(sx * bpp, sy, src.gobs, src.gob_height)
+                             : (size_t)sy * src.pitch + sx * bpp;
+        memcpy(dst.pixel(o), src.pixel(i), bpp);
       }
     }
   }
@@ -4119,12 +4161,16 @@ static void vic_write(EmuState *state, uint64_t addr, uint32_t val) {
   uint32_t offset = (uint32_t)(addr - VIC_BASE);
   if (offset == kVicPramBase) {
     vic.cfg = (uint64_t)val << 8;
+    vic.cfg_set = true;
     vic.loaded = false;
-  } else if (offset == kVicConfig && (val & (1u << 2)))
+  } else if (offset == kVicConfig && (val & (1u << 2))) {
     vic.loaded = vic_load_config(state);
-  else if (offset >= kVicSfcBase0 && offset < kVicSfcBase0 + 8 * 4)
-    vic.sfc[(offset - kVicSfcBase0) / 4] = (uint64_t)val << 8;
-  else if (offset == kVicTarget)
+    vic.load_failed = !vic.loaded;
+  } else if (offset >= kVicSfcBase0 && offset < kVicSfcBase0 + 8 * 4) {
+    unsigned n = (offset - kVicSfcBase0) / 4;
+    vic.sfc[n] = (uint64_t)val << 8;
+    vic.sfc_set[n] = true;
+  } else if (offset == kVicTarget)
     vic.target = (uint64_t)val << 8;
   else if (offset == kVicCompose && (val & 1))
     vic_compose(state);
@@ -4919,6 +4965,7 @@ void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
   } else if (address >= PMC_BASE && address < PMC_BASE + PMC_SIZE) {
     pmc_write(state, address, val);
   } else if (address >= MC_BASE && address < MC_BASE + MC_SIZE) {
+    display_tick(state);
     state->dma.mc_write(uint32_t(address - MC_BASE), val);
   } else if (address >= FLOW_CTLR_BASE &&
              address < FLOW_CTLR_BASE + FLOW_CTLR_SIZE) {
@@ -5147,6 +5194,7 @@ void mmio_init(uc_engine *uc, EmuState *state) {
   pcie_reset(state);
   ccplex_reset(state);
   gic_reset();
+  state->dma.set_irq([](bool level) { gic_set_spi(77, level); });
   dock_reset(state);
   sdhci_reset_regs(sdhci_regs[0]);
   sdhci_reset_regs(sdhci_regs[1]);

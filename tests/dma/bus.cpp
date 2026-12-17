@@ -14,7 +14,10 @@ namespace {
   std::exit(1); \
 } } while (0)
 
-constexpr uint32_t Status = 0, Error = 8, ErrorAddress = 12, Config = 0x10;
+constexpr uint32_t Status = 0, Mask = 4, Error = 8, ErrorAddress = 12, Config = 0x10;
+constexpr uint32_t TlbConfig = 0x14, PtcConfig = 0x18;
+constexpr uint32_t TlbFlush = 0x30, PtcFlush = 0x34, PtcHigh = 0x9B8;
+constexpr uint32_t DcAsid = 0x240, DcbAsid = 0x244, VicAsid = 0x284;
 constexpr uint32_t Asid = 0x1C, Ptb = 0x20, Translate = 0x228, XusbAsid = 0x28C;
 constexpr uint32_t PageFault = 1u << 10, DecodeError = 1u << 6;
 constexpr uint32_t Enable = 1u << 31, Table = 1u << 28;
@@ -211,7 +214,8 @@ void permissions() {
 void clients() {
   constexpr struct { DmaClient client; uint32_t asid, read_id, write_id; } routes[] = {
       {Xusb, XusbAsid, 76, 77}, {DmaClient::Afi, 0x238, 14, 49},
-      {DmaClient::Sdmmc1, 0xA94, 96, 100}, {DmaClient::Sdmmc4, 0xAA0, 99, 103}};
+      {DmaClient::Sdmmc1, 0xA94, 96, 100}, {DmaClient::Sdmmc4, 0xAA0, 99, 103},
+      {DmaClient::Vic, VicAsid, 108, 109}};
   Fixture f;
   f.map();
   for (auto route : routes) {
@@ -219,26 +223,176 @@ void clients() {
     *f.at(Va) = 13;
     *f.at(A) = 27;
     f.set(route.asid, 5);
+    CHECK(!f.dma.translated(client));
     CHECK(f.get(client, Va) == 13);
     f.set(route.asid, Enable | 5);
     f.set(Config, 0);
+    CHECK(!f.dma.translated(client));
     CHECK(f.get(client, Va) == 13);
     f.set(Config, 1);
     CHECK(f.get(client, Va) == 27);
     for (bool write : {false, true}) {
       const auto id = write ? route.write_id : route.read_id;
+      CHECK(f.dma.translated(client, write));
       CHECK(!f.dma.check(client, Va + Page, 1, write));
       f.fault(Va + Page, id, write);
       f.set(Status, PageFault);
       const auto off = Translate + 4 * (id / 32);
       const auto prior = f.reg(off);
       f.set(off, prior & ~(1u << (id % 32)));
+      CHECK(!f.dma.translated(client, write) && f.dma.translated(client, !write));
       CHECK(f.dma.check(client, Va + Page, 1, write));
       CHECK(!f.dma.check(client, Va + Page, 1, !write));
       f.set(Status, PageFault);
       f.set(off, prior);
     }
   }
+}
+
+void scanout_clients() {
+  Fixture f;
+  f.map();
+  f.set(DcAsid, Enable | 5);
+  f.set(DcbAsid, Enable | 6);
+  // Both controllers see the same IOVA, backed by different ASIDs.
+  constexpr auto other = Root + 3 * Page;
+  f.set(Asid, 6);
+  f.set(Ptb, entry(other));
+  f.put(pde(Va, other), entry(DRAM_BASE + 2 * Section));
+  *f.at(A) = 11;
+  *f.at(Va + 2 * Section) = 22;
+  *f.at(Va) = 33;
+  constexpr struct { DmaClient client; unsigned id, expected; } cases[] = {
+      {DmaClient::DcA, 1, 11}, {DmaClient::DcB, 3, 11}, {DmaClient::DcC, 5, 11},
+      {DmaClient::DcD, 115, 11}, {DmaClient::DcT, 90, 11}, {DmaClient::DcCursor, 16, 11},
+      {DmaClient::DcbA, 2, 22}, {DmaClient::DcbB, 4, 22}, {DmaClient::DcbC, 6, 22},
+      {DmaClient::DcbCursor, 17, 22}};
+  for (auto c : cases) {
+    CHECK(f.dma.translated(c.client) && f.get(c.client, Va) == c.expected);
+    CHECK(!f.dma.translated(c.client, true) && !f.dma.check(c.client, Va, 1, true));
+    CHECK(!f.dma.check(c.client, Va + Section, 1, false));
+    f.fault(Va + Section, c.id, false);
+    f.set(Status, PageFault);
+    auto off = Translate + 4 * (c.id / 32);
+    auto prior = f.reg(off);
+    f.set(off, prior & ~(1u << (c.id % 32)));
+    CHECK(!f.dma.translated(c.client) && f.get(c.client, Va) == 33);
+    CHECK(f.dma.translated(c.id == 1 ? DmaClient::DcB : DmaClient::DcA));
+    f.set(off, prior);
+  }
+}
+
+void mapped_pages() {
+  Fixture f;
+  auto &d = f.dma;
+  constexpr auto vic = DmaClient::Vic;
+  std::vector<uint8_t *> pages;
+  CHECK(d.map_pages(vic, IRAM_BASE + 17, Page, false, pages));
+  CHECK(pages.size() == 2 && pages[0] == f.iram.data() && pages[1] == f.iram.data() + Page);
+  CHECK(d.map_pages(vic, Va, 0, true, pages) && pages.empty());
+  f.map(Full, Full, Nonsecure | Write);
+  f.set(VicAsid, Enable | 5);
+  f.put(pte(Va + Page), entry(B));
+  CHECK(d.map_pages(vic, Va + Page - 2, 6, true, pages));
+  CHECK(pages.size() == 2 && pages[0] == f.at(A) && pages[1] == f.at(B));
+  pages[0][Page - 1] = 17;
+  pages[1][0] = 38;
+  CHECK(*f.at(A + Page - 1) == 17 && *f.at(B) == 38 && !*f.at(Va + Page));
+  CHECK(!d.map_pages(vic, Va + 16, 1, false, pages) && pages.empty());
+  f.fault(Va + 16, 108, false);
+  f.set(Status, PageFault);
+  CHECK(!d.map_pages(vic, Va + 16, 2 * Page, true, pages) && pages.empty());
+  f.fault(Va + 2 * Page, 109, true);
+  f.put(pde(Va), entry(DRAM_BASE + Section));
+  CHECK(d.map_pages(vic, Va + 4, 3 * Page - 4, false, pages));
+  CHECK(pages.size() == 3 && pages[0] == f.at(Va + Section) &&
+        pages[2] == f.at(Va + Section + 2 * Page));
+  CHECK(!d.map_pages(vic, UINT64_MAX - 1, 4, false, pages) && pages.empty());
+}
+
+void cache_flushes() {
+  Fixture f;
+  f.map();
+  f.set(TlbConfig, 0x30000030);
+  f.set(PtcConfig, 0x28000F3F);
+  *f.at(A) = 1;
+  *f.at(B) = 2;
+  // Two pages in the same 64-byte PTC atom but different 16 KiB groups.
+  constexpr auto next = Va + 4 * Page;
+  constexpr uint32_t group = ((Va & 0xFFFFC000u) >> 12) | 3;
+  constexpr uint32_t section = ((Va & 0xFFC00000u) >> 12) | 2;
+  constexpr uint32_t asid5 = Enable | (5u << 24);
+  f.put(pte(next), entry(A));
+  CHECK(f.get(Xusb, Va) == 1);
+  f.put(pte(Va), entry(B, Nonsecure | Read));
+  f.put(pte(next), entry(B));
+  CHECK(f.get(Xusb, next) == 1); // The earlier fill cached the complete atom.
+  f.set(PtcHigh, 1);
+  f.set(PtcFlush, pte(Va) | 1);
+  f.set(TlbFlush, asid5 | group);
+  CHECK(f.get(Xusb, Va) == 1); // Same low address, wrong physical high word.
+  f.set(PtcHigh, 0);
+  f.set(PtcFlush, (pte(Va) + 64) | 1);
+  f.set(TlbFlush, 0);
+  CHECK(f.get(Xusb, Va) == 1 && f.get(Xusb, next) == 1);
+  f.set(PtcFlush, pte(next) | 1);
+  f.set(TlbFlush, Enable | (6u << 24) | group);
+  CHECK(f.get(Xusb, Va) == 1); // Right atom, wrong ASID.
+  f.set(TlbFlush, asid5 | group);
+  CHECK(f.get(Xusb, Va) == 2 && f.get(Xusb, next) == 1);
+  CHECK(!f.dma.check(Xusb, Va, 1, true)); // A cached read never grants write.
+  f.fault(Va, 77, true);
+  f.set(Status, PageFault);
+  f.set(TlbFlush, section);
+  CHECK(f.get(Xusb, next) == 2);
+
+  // Cache a section and page independently for the same low VA. ASID
+  // invalidation spans clients and all high words selecting that ASID.
+  constexpr auto high = Va + (1ULL << 32);
+  constexpr auto other = Root + 3 * Page;
+  f.set(Asid, 6);
+  f.set(Ptb, entry(other));
+  f.set(XusbAsid, Enable | (6u << 8) | 5);
+  f.set(VicAsid, Enable | 5);
+  f.put(pde(Va, other), entry(DRAM_BASE + 2 * Section));
+  *f.at(Va + 2 * Section) = 3;
+  CHECK(f.get(Xusb, high) == 3);
+  f.put(pde(Va, other), entry(DRAM_BASE + Section));
+  f.put(pte(Va), entry(A));
+  f.set(PtcFlush, 0);
+  f.set(TlbFlush, asid5);
+  CHECK(f.get(DmaClient::Vic, Va) == 1 && f.get(Xusb, high) == 3);
+  f.set(TlbFlush, 0);
+  CHECK(f.get(Xusb, high) == 1);
+  f.set(Ptb, entry(other, Write | Nonsecure));
+  CHECK(!f.dma.check(Xusb, high, 1, false)); // PTB permissions changed.
+  f.fault(high, 76, false);
+  f.dma.reset();
+  CHECK(!f.reg(PtcConfig) && !f.reg(TlbConfig) && !f.reg(PtcHigh));
+}
+
+void interrupts() {
+  Fixture f;
+  f.map();
+  static bool asserted = true;
+  f.dma.set_irq([](bool level) { asserted = level; });
+  CHECK(!asserted);
+  CHECK(!f.dma.check(Xusb, Va + Page, 1, false) && !asserted);
+  f.set(Mask, DecodeError);
+  CHECK(!asserted);
+  f.set(Mask, PageFault);
+  CHECK(asserted);
+  f.set(Mask, 0);
+  CHECK(!asserted && f.reg(Status) == PageFault);
+  f.set(Mask, PageFault | DecodeError);
+  CHECK(asserted && !f.dma.check(DmaClient::Usb2, MC_BASE, 4, false));
+  f.set(Status, PageFault);
+  CHECK(asserted && f.reg(Status) == DecodeError);
+  f.set(Status, DecodeError);
+  CHECK(!asserted);
+  CHECK(!f.dma.check(Xusb, Va + Page, 1, true) && asserted);
+  f.dma.reset();
+  CHECK(!asserted && !f.reg(Mask));
 }
 
 void sections_and_asids() {
@@ -314,6 +468,10 @@ int main() {
   faults_are_atomic();
   permissions();
   clients();
+  scanout_clients();
+  mapped_pages();
+  cache_flushes();
+  interrupts();
   sections_and_asids();
   high_physical_addresses();
   std::puts("dma bus: PASS");

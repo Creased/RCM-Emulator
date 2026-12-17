@@ -187,6 +187,10 @@ DISPLAY_PAYLOADS = $(DISPLAY_CASES:%=tests/display/payload_%.bin)
 DISPLAY_P2 = tests/display/p2_1.bin tests/display/p2_2.bin tests/display/p2_3.bin
 DISPLAY_HOST = tests/display/timing tests/display/color
 
+tests/display/smmu.bin: tests/display/smmu.c tests/display/link.ld
+	$(TEST_CC) $(TEST_CFLAGS) -T tests/display/link.ld -o $(@:.bin=.elf) $<
+	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
+
 tests/display/p2_%.bin: tests/display/p2.c tests/display/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -DSCENARIO=$* -T tests/display/link.ld -o $(@:.bin=.elf) $<
 	$(TEST_OBJCOPY) -O binary $(@:.bin=.elf) $@
@@ -201,10 +205,11 @@ tests/display/payload_%.bin: tests/display/payload.c tests/display/link.ld
 	    -T tests/display/link.ld -o tests/display/payload_$*.elf $<
 	$(TEST_OBJCOPY) -O binary tests/display/payload_$*.elf $@
 
-test-display: $(OUTPUT) $(DISPLAY_PAYLOADS) $(DISPLAY_P2) $(DISPLAY_HOST)
+test-display: $(OUTPUT) $(DISPLAY_PAYLOADS) $(DISPLAY_P2) $(DISPLAY_HOST) tests/display/smmu.bin
 	./tests/display/timing
 	./tests/display/color
 	sh tests/display/p2.sh ./$(OUTPUT) tests/display
+	sh tests/display/smmu.sh ./$(OUTPUT) tests/display
 	sh tests/display/run.sh ./$(OUTPUT) tests/display
 
 test-storage: $(OUTPUT) tests/storage/block_image tests/storage/payload.bin
@@ -247,5 +252,6 @@ clean:
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \
 	      tests/usb/payload_*.elf tests/usb/payload_*.bin tests/usb/out_*.log \
 	      tests/display/payload_*.elf tests/display/payload_*.bin \
+	      tests/display/smmu.elf tests/display/smmu.bin tests/display/out_smmu.log \
 	      $(DISPLAY_P2) $(DISPLAY_P2:.bin=.elf) $(DISPLAY_HOST) $(DISPLAY_HOST:%=%.d) tests/display/out_p2.log \
 	      $(WIN_OUT) $(WIN_OBJS) $(WIN_OBJS:.o=.d)

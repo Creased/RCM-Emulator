@@ -177,7 +177,6 @@ struct Win {
   uint32_t xf = 0, layer = 0, blend_layer = 0, blend_match = 0;
   size_t len = 0;
   const uint8_t *mem = nullptr;
-  std::vector<uint8_t> copy; // when the surface is not in the DRAM window
 };
 
 // Byte offset of surface pixel (sx, sy).
@@ -194,9 +193,24 @@ inline size_t fetch_off(const Win &w, uint32_t sx, uint32_t sy) {
   }
 }
 
+constexpr DmaClient scanout_clients[2][4] = {
+    {DmaClient::DcA, DmaClient::DcB, DmaClient::DcC, DmaClient::DcD},
+    {DmaClient::DcbA, DmaClient::DcbB, DmaClient::DcbC, DmaClient::Count}};
+
+bool window_translated(const EmuState *state, unsigned head, int idx) {
+  const auto client = scanout_clients[head][idx];
+  if (client != DmaClient::Count)
+    return state->dma.translated(client);
+  // Head B has no hardware window D. Keep the emulator's fourth slot
+  // available for physical scanout only while the whole head bypasses.
+  return state->dma.translated(DmaClient::DcbA) ||
+         state->dma.translated(DmaClient::DcbB) ||
+         state->dma.translated(DmaClient::DcbC);
+}
+
 // Build window w from its active register file; false if it shows nothing.
-bool load_window(EmuState *state, uc_engine *uc, int idx, const uint32_t *r,
-                 int swizzle_override, Win &w) {
+bool load_window(EmuState *state, uc_engine *uc, unsigned head, int idx,
+                 const uint32_t *r, int swizzle_override, Win &w) {
   if (!(r[dcwin::OPTIONS] & dcwin::WIN_ENABLE))
     return false;
   w.idx = idx;
@@ -237,7 +251,11 @@ bool load_window(EmuState *state, uc_engine *uc, int idx, const uint32_t *r,
   w.stride = r[dcwin::LINE_STRIDE] & 0xFFFF;
   if (!w.stride)
     w.stride = w.src_w * w.bpp;
-  w.addr = (uint64_t)r[dcwin::START_ADDR] + (int64_t)state->manual_offset;
+  const int64_t addr = ((int64_t(r[dcwin::START_ADDR_HI] & 3) << 32) |
+                        r[dcwin::START_ADDR]) + state->manual_offset;
+  if (addr < 0)
+    return false;
+  w.addr = addr;
   // The fetch starts at START_ADDR + ADDR_V_OFFSET * LINE_STRIDE +
   // ADDR_H_OFFSET (TRM 24.11.1): the window's top-left pixel, or top-right
   // with H_DIRECTION, bottom-left with V_DIRECTION - in surface terms,
@@ -262,15 +280,32 @@ bool load_window(EmuState *state, uc_engine *uc, int idx, const uint32_t *r,
   }
   if (w.len == 0 || w.len > 64u * 1024 * 1024)
     return false;
-  if (state->dram_low_ptr && w.addr >= DRAM_BASE &&
-      w.addr + w.len <= DRAM_BASE + DRAM_WINDOW_SIZE) {
-    w.mem = state->dram_low_ptr + (w.addr - DRAM_BASE);
-  } else {
-    w.copy.resize(w.len);
-    if (uc_mem_read(uc, w.addr, w.copy.data(), w.len) != UC_ERR_OK)
+  const bool translated = window_translated(state, head, idx);
+  const auto client = scanout_clients[head][idx];
+  if (translated && client == DmaClient::Count)
+    return false;
+  if (!translated) {
+    constexpr uint64_t end = DRAM_BASE + DRAM_WINDOW_SIZE;
+    if (w.addr >= end || w.len > end - w.addr)
       return false;
-    w.mem = w.copy.data();
+    if (state->dram_low_ptr && w.addr >= DRAM_BASE) {
+      w.mem = state->dram_low_ptr + (w.addr - DRAM_BASE);
+      return true;
+    }
   }
+  // Both heads compose synchronously on the emulator thread. Reuse the
+  // storage, but fetch again before the frame cache check: the same IOVA
+  // can name different pages or lose permissions between frames.
+  static std::vector<uint8_t> scratch[4];
+  auto &copy = scratch[idx];
+  copy.resize(w.len);
+  if (translated) {
+    if (!state->dma.read(client, w.addr, copy.data(), w.len))
+      return false; // hide this window, never retry the IOVA as physical
+  } else if (!uc || uc_mem_read(uc, w.addr, copy.data(), w.len) != UC_ERR_OK) {
+    return false;
+  }
+  w.mem = copy.data();
   return true;
 }
 
@@ -380,7 +415,7 @@ void compose_tv(EmuState *state, uc_engine *uc) {
   std::vector<Win> wins;
   for (int i = 0; i < 4; i++) {
     Win wn;
-    if (load_window(state, uc, i, state->dcb_win_active[i], -1, wn))
+    if (load_window(state, uc, 1, i, state->dcb_win_active[i], -1, wn))
       wins.push_back(std::move(wn));
   }
   std::stable_sort(wins.begin(), wins.end(),
@@ -409,9 +444,9 @@ void tv_update(EmuState *state, uc_engine *uc) {
   SDL_ShowWindow(tv_window);
   TvState t;
   dock_tv_state(state, &t);
-  // One-shot frames were latched on the guest clock. Continuous frames
-  // need only be composed when there is a working link and a host refresh.
-  if (t.video && state->dc[1].timing.mode() == 1)
+  // One-shot and translated frames were latched on the guest clock.
+  if (t.video && state->dc[1].timing.mode() == 1 &&
+      !sdl_display_translated(state, 1))
     compose_tv(state, uc);
   uint32_t w = tv_width, h = tv_height;
   char title[256];
@@ -473,7 +508,7 @@ void compose_panel(EmuState *state, uc_engine *uc) {
     if (!r)
       continue;
     Win w;
-    if (load_window(state, uc, i, r, g_swizzle_override, w))
+    if (load_window(state, uc, 0, i, r, g_swizzle_override, w))
       wins.push_back(std::move(w));
   }
   // The TRM sorts windows by depth into the blend stages (24.3.12) without
@@ -577,6 +612,17 @@ void compose_panel(EmuState *state, uc_engine *uc) {
 
 } // namespace
 
+bool sdl_display_translated(const EmuState *state, unsigned head) {
+  if (head == 0 && !state->dc_programmed)
+    return window_translated(state, 0, 0); // boot framebuffer
+  const auto *wins = head ? state->dcb_win_active : state->dc_win_active;
+  for (int i = 0; i < 4; ++i)
+    if ((wins[i][dcwin::OPTIONS] & dcwin::WIN_ENABLE) &&
+        window_translated(state, head, i))
+      return true;
+  return false;
+}
+
 void sdl_display_frame(EmuState *state, unsigned head) {
   if (head == 1) {
     compose_tv(state, state->uc);
@@ -610,7 +656,8 @@ void sdl_display_update(EmuState *state, uc_engine *uc) {
   tv_update(state, uc);
   if (!renderer) return;
   const auto &timing = state->dc[0].timing;
-  if (!timing.command_written || timing.mode() == 1)
+  if ((!timing.command_written || timing.mode() == 1) &&
+      !sdl_display_translated(state, 0))
     compose_panel(state, uc);
   if (g_frame.empty()) return;
   uint32_t out_w = state->last_out_w.load(), out_h = state->last_out_h.load();
