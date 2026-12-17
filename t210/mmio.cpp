@@ -11,6 +11,7 @@
 #include "ccplex.h"
 #include "pcie.h"
 #include "gic.h"
+#include "gpu.h"
 #include "dock.h"
 #include "usb.h"
 #include "regcache.h"
@@ -4684,7 +4685,8 @@ static uint32_t i2c_empty_bus_read(uint64_t address) {
 }
 
 uint32_t mmio_bus_read(EmuState *state, uint64_t address, unsigned size) {
-  (void)size;
+  if (address >= GPU_BASE && address < GPU_BASE + GPU_SIZE)
+    return gpu_read(state, uint32_t(address - GPU_BASE), size);
   // host1x syncpoints: the heads' per-frame increments are brought up to
   // date before a read, so a payload timing frames inside one BPMP batch
   // (a paced TIMERUS wait) sees them.
@@ -4888,6 +4890,13 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
 void mmio_bus_write(EmuState *state, uint64_t address, unsigned size,
                     uint64_t value) {
   uint32_t val = (uint32_t)value;
+  if (address >= GPU_BASE && address < GPU_BASE + GPU_SIZE) {
+    gpu_write(state, uint32_t(address - GPU_BASE), size, val, [](unsigned id) {
+      if (id < 192)
+        ++mmio_regs[HOST1X_BASE + 0x3080 + 4 * id];
+    });
+    return;
+  }
   // BAR writes can cover the entire 4 MiB chip. The endpoint owns its
   // storage and enforces PCIe access checks, so skip the fallback cache.
   if (address >= PCIE_MEM_BASE && address < PCIE_MEM_BASE + PCIE_MEM_MODEL_SIZE) {
@@ -5087,6 +5096,7 @@ const struct {
     {SDMMC4_BASE, SDMMC_SIZE},
     {APB_MISC_BASE, APB_MISC_SIZE},
     {HOST1X_BASE, HOST1X_SIZE},
+    {GPU_BASE, GPU_SIZE},
     {VIC_BASE, VIC_SIZE},
     {SYSREG_BASE, SYSREG_SIZE},
     {I2S_BASE, I2S_SIZE},
@@ -5194,6 +5204,7 @@ void mmio_init(uc_engine *uc, EmuState *state) {
   pcie_reset(state);
   ccplex_reset(state);
   gic_reset();
+  gpu_reset();
   state->dma.set_irq([](bool level) { gic_set_spi(77, level); });
   dock_reset(state);
   sdhci_reset_regs(sdhci_regs[0]);
@@ -5224,6 +5235,7 @@ void mmio_soft_reset(EmuState *state, bool power_cycle) {
 
   mmio_regs.clear();
   state->dma.reset();
+  gpu_reset();
   for (auto &u : uart_ports)
     u = UartPort();
   for (auto &fifo : state->uart_rx_fifo)

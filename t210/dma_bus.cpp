@@ -20,7 +20,8 @@ constexpr Route routes[] = {
     {"DISPLAY0A", 0x240, 1}, {"DISPLAY0B", 0x240, 3}, {"DISPLAY0C", 0x240, 5},
     {"DISPLAYD", 0x240, 115}, {"DISPLAYT", 0x240, 90},
     {"DISPLAY0AB", 0x244, 2}, {"DISPLAY0BB", 0x244, 4}, {"DISPLAY0CB", 0x244, 6},
-    {"DISPLAYHC", 0x240, 16}, {"DISPLAYHCB", 0x244, 17}};
+    {"DISPLAYHC", 0x240, 16}, {"DISPLAYHCB", 0x244, 17},
+    {"GPU", 0, 88, 89}}; // physical output of the GPU's own page walker
 static_assert(sizeof(routes) / sizeof(*routes) == size_t(DmaClient::Count));
 
 constexpr uint32_t Read = 1u << 31, Write = 1u << 30, Nonsecure = 1u << 29;

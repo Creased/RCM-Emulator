@@ -151,6 +151,10 @@ constexpr uint64_t VIC_SIZE = 0x40000;
 constexpr uint64_t HOST1X_BASE = 0x50000000;
 constexpr uint64_t HOST1X_SIZE = 0x40000;
 
+// GM20B register aperture followed by BAR1 (channel user pages).
+constexpr uint64_t GPU_BASE = 0x57000000;
+constexpr uint64_t GPU_SIZE = 0x02000000;
+
 // BPMP Cache
 constexpr uint64_t BPMP_CACHE_BASE = 0x50040000;
 constexpr uint64_t BPMP_CACHE_SIZE = 0x1000;

@@ -7,7 +7,7 @@
 
 enum class DmaClient {
   Usb2, Xusb, Sdmmc1, Sdmmc4, Afi, Vic,
-  DcA, DcB, DcC, DcD, DcT, DcbA, DcbB, DcbC, DcCursor, DcbCursor, Count
+  DcA, DcB, DcC, DcD, DcT, DcbA, DcbB, DcbC, DcCursor, DcbCursor, Gpu, Count
 };
 
 struct DmaWrite {

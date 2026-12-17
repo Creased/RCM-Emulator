@@ -218,6 +218,19 @@ VIC leaves the target untouched on a failed transfer. A scanout fault hides
 the affected window until the guest fixes the mapping. The memory controller
 can signal faults through GIC interrupt 109.
 
+## Headless Maxwell copies
+
+The GM20B model runs GPFIFO command buffers on both Erista and Mariko.
+A guest can bind a channel, map its buffers through GPU page tables, issue
+a linear or pitched copy, release a semaphore and increment host1x
+syncpoints. Writes to GP_PUT execute synchronously. A failed entry leaves
+GP_GET at that entry so the driver can repair the mapping and ring the
+same doorbell again.
+
+This covers the copy engine. Shader execution, 3D rendering, firmware
+boot and asynchronous scheduling are outside this model. See the
+[channel interface](DESIGN.md#maxwell-channels) and [guest](tests/gpu/payload.c).
+
 ## Offline BCM4356 Wi-Fi
 
 With `--wifi-radio healthy` (the default), a CPU0 driver can discover one
@@ -340,6 +353,7 @@ make UNICORN_DIR="$d/prefix" test-mmufault
 ```bash
 make test                                   # All suites below (arm-none-eabi-gcc, AArch64 GCC, Python 3)
 make test-mmufault                          # CPU0 aborts with the MMU enabled (Unicorn 2.1+)
+make test-gpu                               # GMMU, GPFIFO copies and syncpoints on both SoCs
 make test-dma                               # DMA bus, translated SDMMC and the USB suite
 make test-wifi                              # Offline BCM4356 host tests and AArch64 guest
 make test-bpmp                              # Interrupt controller, ARM/Thumb returns, FLOW waits and watchdog resets
@@ -630,10 +644,11 @@ flowchart LR
     root --> t210["t210/<br/>(SoC peripheral models)"]
     root --> display["display/"]
     root --> linux["linux/<br/>kernel boot: boot.c, shim.S, run.sh"]
-    root --> tests["tests/<br/>bpmp/, ccplex/, kernelcpu/, mmufault/, se/, usb/, dma/, storage/, display/, joycon/, wifi/, hwtest/"]
+    root --> tests["tests/<br/>bpmp/, ccplex/, kernelcpu/, mmufault/, se/, usb/, dma/, gpu/, storage/, display/, joycon/, wifi/, hwtest/"]
 
     t210 --> mmio["mmio.{h,cpp}<br/>memory_map.h<br/>regcache.h, tegra_bl.h"]
     t210 --> dma["dma_bus.{h,cpp}<br/>Device DMA and Tegra SMMU"]
+    t210 --> gpu["gpu, gpu_channel, gpu_memory<br/>Maxwell GPFIFO, DMA copy and GMMU"]
     t210 --> cpus["bpmp.{h,cpp} BPMP clock<br/>ccplex.{h,cpp} CPU0 (A57)<br/>gic.{h,cpp} GIC-400"]
     t210 --> pcie["pcie.{h,cpp}<br/>root complex + CYW4356"]
     pcie --> wifi["bcm4356, bcm4356_msgbuf, bcm4356_wl<br/>chip memory, rings and offline Wi-Fi"]

@@ -172,6 +172,31 @@ translation enables. A missing page suppresses the affected window for that
 frame. Scanout with translation runs at guest frame boundaries so headless
 execution and visible rendering raise the same faults.
 
+### Maxwell channels
+
+GM20B BAR0 starts at `0x57000000`. Bind one of 128 channels at offset
+`0x800000 + 8 * channel` with bit 31 and the physical instance page.
+The instance gives the ring base and log2 length at `0x48`, and the page
+directory at `0x200`. Set bit 28 at `0x2254` to enable the BAR1 user
+pages at `0x58000000` plus the configured page offset. Each 512-byte
+user page exposes GP_GET at `0x88` and GP_PUT at `0x8c`.
+
+The [GMMU](t210/gpu_memory.cpp) walks 38-bit virtual addresses independently
+of CPU0 and the Tegra SMMU. A valid 4 KiB leaf takes precedence over a 64 or
+128 KiB mapping, even if it denies access. Physical accesses use the
+checked DMA bus. GPU addresses selecting the separate bit-34 system MMU
+path are unsupported.
+
+Each GPFIFO entry commits its copy, semaphore releases and host1x increments
+together. The synchronous model accepts one pitch-linear B0B5 copy launch per
+entry. A rejected submission sets bit 28 at `0x2100`. Mask it at `0x2140` or
+write one to clear the status. The enabled error drives GIC SPI 157. Unbinding
+a channel drops its ring cursors and method state. Other channels continue.
+
+The register and packet formats follow the pinned
+[channel interface](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/ahb/gpu/gpu.c)
+and [copy engine](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/ahb/gpu/core/dma.cc).
+
 ### BCM4356 Wi-Fi
 
 The [PCIe model](t210/pcie.cpp) checks the CPU master, MSELECT, clock and
