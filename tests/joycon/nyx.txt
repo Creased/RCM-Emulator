@@ -1,0 +1,21 @@
+# Optional smoke test for Hekate 6.5.2 / Nyx 1.9.2 on a disposable FAT image.
+# Use matching bootloader/sys files, autoboot=0 in hekate_ipl.ini, and
+# homescreen=2, jcdisable=0, timeoffset=1 in nyx.ini. Start in an empty
+# directory with --joycon both --input-script /path/to/tests/joycon/nyx.txt
+# and no boot entries. The snapshots are raw BGRA with matching .meta files.
+8000 SNAP launch.rgba
++1000 JC R B ON
++200 JC R B OFF
++1800 SNAP home.rgba
++1000 JC R PLUS ON
++200 JC R PLUS OFF
++1800 SNAP console.rgba
++500 JC L MINUS ON
++180 JC L MINUS OFF
++800 SNAP back.rgba
+# Move the pointer from the origin to the Tools tab and click it.
++500 JC L STICK 3160 1830
++660 JC L STICK 2048 2048
++200 JC R A ON
++180 JC R A OFF
++1100 SNAP tools.rgba

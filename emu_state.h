@@ -16,6 +16,7 @@
  */
 
 #include <unicorn/unicorn.h>
+#include "t210/joycon_rail.h"
 
 // Bluetooth radio behaviour, selected by `[bluetooth] radio=` in rcm_emu.ini
 // or `--bt-radio` on the command line. The Broadcom CYW4356 model in
@@ -628,7 +629,7 @@ struct EmuState {
     // port index against that same table (uart_bases[] in t210/mmio.cpp), not
     // by dividing the offset. Index order is therefore A=0..E=4.
     //
-    // - uart_tx_log[idx] mirrors every byte the payload writes to that
+    // - uart_tx_log[idx] mirrors printable console bytes written to that
     //   port's TX register, so the console window can render scrolling
     //   history without having to re-parse stdout. Capped at ~64 KB by a
     //   simple "drop the front when too big" trim.
@@ -643,6 +644,21 @@ struct EmuState {
     static constexpr size_t N_UARTS = 5;
     std::string             uart_tx_log[N_UARTS];
     std::deque<uint8_t>     uart_rx_fifo[N_UARTS];
+
+    // A rail and the interactive console cannot own the same UART. Flush
+    // terminal input on attach and any unread controller bytes on detach.
+    JoyConRail joycons[2] = {JoyConRail(false), JoyConRail(true)};
+    JoyConRail *uart_rail(int port) {
+        JoyConRail *rail = port == 1 ? &joycons[1] : port == 2 ? &joycons[0] : nullptr;
+        return rail && rail->attached ? rail : nullptr;
+    }
+    void set_joycon_attached(bool right, bool attached) {
+        JoyConRail &rail = joycons[right];
+        if (rail.attached == attached) return;
+        uart_rx_fifo[right ? 1 : 2].clear();
+        joycon_set_attached(rail, attached);
+    }
+
     // Bytes the emulated PC sends to a USB serial port (USBSER events).
     std::deque<uint8_t>     usb_serial_rx;
 };

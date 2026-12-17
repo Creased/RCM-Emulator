@@ -3,6 +3,7 @@
 
 #include "config_window.h"
 #include "emu_state.h"
+#include "t210/joycon_hid.h"
 #include "t210/mmio.h"
 
 #include "imgui.h"
@@ -24,6 +25,10 @@ Uint32        g_window_id = 0;
 // Reset every tweakable to its EmuState constructor default.
 // Kept as one function so the body and emu_state.h stay obviously in sync.
 void reset_to_defaults(EmuState *s) {
+    for (auto &rail : s->joycons) {
+        s->set_joycon_attached(rail.right, false);
+        rail = JoyConRail(rail.right);
+    }
     s->bat_soc_pct       = 80;
     s->bat_vcell_mv      = 3950;
     s->bat_temp_c10      = 250;
@@ -431,6 +436,38 @@ bool atomic_hex_input(const char *label, std::atomic<uint32_t> &a) {
     return false;
 }
 
+void joycon_controls(EmuState *state, bool right) {
+    auto &rail = state->joycons[right];
+    ImGui::PushID(right ? 1 : 0);
+    bool attached = rail.attached;
+    if (ImGui::Checkbox(right ? "Right (UART-B)" : "Left (UART-C)", &attached))
+        state->set_joycon_attached(right, attached);
+    if (attached) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", rail.link.connected ? "Connected" : "Waiting for guest");
+        int axes[2] = {rail.x, rail.y};
+        if (ImGui::SliderInt2("Stick X/Y", axes, 0, 4095, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+            rail.x = (uint16_t)axes[0];
+            rail.y = (uint16_t)axes[1];
+        }
+        int level = rail.battery;
+        if (ImGui::SliderInt("Battery", &level, 0, 4, "%d", ImGuiSliderFlags_AlwaysClamp))
+            rail.battery = (uint8_t)level;
+        int i = 0;
+        for (auto &button : joycon_buttons[right]) {
+            if (i++ % 4) ImGui::SameLine();
+            bool held = (rail.buttons & button.mask) != 0;
+            if (ImGui::Checkbox(button.name, &held))
+                rail.buttons ^= button.mask;
+        }
+        if (ImGui::Button("Release buttons and center stick")) {
+            rail.buttons = 0;
+            rail.x = rail.y = 2048;
+        }
+    }
+    ImGui::PopID();
+}
+
 void build_ui(EmuState *state) {
     // Fill the OS window with a single ImGui window (no decorations).
     int win_w = 0, win_h = 0;
@@ -516,6 +553,14 @@ void build_ui(EmuState *state) {
         }
     }
 
+
+    if (ImGui::CollapsingHeader("Wired Joy-Cons")) {
+        ImGui::TextWrapped("Each attached controller takes over its UART. "
+                           "Detach the right controller to use the UART-B console.");
+        joycon_controls(state, false);
+        ImGui::Separator();
+        joycon_controls(state, true);
+    }
 
     if (ImGui::CollapsingHeader("Bluetooth (CYW4356)")) {
         // Selected before the probe runs; press 'a' on the payload's pager to

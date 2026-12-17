@@ -288,7 +288,7 @@ int main(int argc, char *argv[]) {
     if (argc < 2) {
         picked = payload_picker_run();
         if (picked.empty()) {
-            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--boot0 <boot0.bin>] [--rawnand <rawnand_prefix>] [--prod-keys <prod.keys>] [--oem erista|mariko] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
+            fprintf(stderr, "Usage: %s <payload.bin> [--sd <sd.img>] [--boot0 <boot0.bin>] [--rawnand <rawnand_prefix>] [--prod-keys <prod.keys>] [--oem erista|mariko] [--joycon none|left|right|both] [--bt-radio healthy|faulty|absent] [--wifi-radio healthy|faulty|absent] [--fault NAME[,NAME]|list]\n", argv[0]);
             fprintf(stderr, "\nControls:\n");
             fprintf(stderr, "  Arrow Up/Down = VOL+/VOL- buttons\n");
             fprintf(stderr, "  Enter         = POWER button\n");
@@ -341,6 +341,15 @@ int main(int argc, char *argv[]) {
             rawnand_prefix = argv[++i];
         } else if (strcmp(argv[i], "--prod-keys") == 0 && i + 1 < argc) {
             prod_keys_path = argv[++i];
+        } else if (strcmp(argv[i], "--joycon") == 0) {
+            std::string side = i + 1 < argc ? argv[++i] : "";
+            if (side != "none" && side != "left" && side != "right" && side != "both") {
+                fprintf(stderr, "[emu] --joycon expects none, left, right or both\n");
+                return 1;
+            }
+            state.set_joycon_attached(false, side == "left" || side == "both");
+            state.set_joycon_attached(true, side == "right" || side == "both");
+            printf("[emu] Wired Joy-Cons: %s (left UART-C, right UART-B)\n", side.c_str());
         } else if (strcmp(argv[i], "--dock") == 0 && i + 1 < argc) {
             // What is on the USB-C port. Same contract as --oem: overrides
             // the ini. "nintendo", "thirdparty" (Ugreen-style), "charger",

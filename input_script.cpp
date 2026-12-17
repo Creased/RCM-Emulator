@@ -29,6 +29,12 @@
 //     <when> WAIT_UART <timeout_ms> <marker>
 //   Pause the script clock until UART-B prints the marker or time runs out.
 //
+//     <when> JC L|R ATTACH|DETACH
+//     <when> JC L|R <button> ON|OFF
+//     <when> JC L|R STICK <x> <y>
+//     <when> JC L|R BATTERY <0..4>
+//   Rail events are instantaneous. Controls keep their value until changed.
+//
 //     <when> SNAP <file>
 //
 //   writes the next frame the display shows to <file>, raw like last_fb.rgba
@@ -50,6 +56,7 @@
 
 #include "input_script.h"
 #include "emu_state.h"
+#include "t210/joycon_hid.h"
 
 #include <algorithm>
 #include <cctype>
@@ -62,7 +69,9 @@
 namespace {
 
 enum class Key { Power, VolUp, VolDown, Uart, UartFile, UsbSer, UsbSerFile, Tap, Snap,
-                 WaitUart };
+                 WaitUart, JoyCon };
+enum class RailAction { Attach, Button, Stick, Battery };
+
 struct Event {
   uint64_t at_us = 0;   // press time
   uint64_t until_us = 0; // release time
@@ -71,7 +80,10 @@ struct Event {
   bool released = false;
   bool matched = false;  // WAIT_UART marker seen during this boot
   std::string data;      // UART / UARTFILE payload, SNAP file
-  uint16_t x = 0, y = 0; // TAP: panel-raw coordinates
+  uint16_t x = 0, y = 0; // TAP panel coordinates or JC stick / battery
+  RailAction action = RailAction::Attach;
+  bool right = false, on = false;
+  uint32_t mask = 0;
 };
 
 std::vector<Event> g_events;
@@ -93,6 +105,7 @@ const char *key_name(Key k) {
   case Key::Tap: return "TAP";
   case Key::Snap: return "SNAP";
   case Key::WaitUart: return "WAIT_UART";
+  case Key::JoyCon: return "JC";
   default: return "VOL-";
   }
 }
@@ -118,6 +131,7 @@ bool parse_key(const std::string &tok, Key *out) {
   if (s == "TAP" || s == "T") { *out = Key::Tap; return true; }
   if (s == "SNAP") { *out = Key::Snap; return true; }
   if (s == "WAIT_UART") { *out = Key::WaitUart; return true; }
+  if (s == "JC") { *out = Key::JoyCon; return true; }
   return false;
 }
 
@@ -128,6 +142,53 @@ bool decimal(const std::string &s, unsigned limit, uint16_t &out) {
   if (n > limit) return false;
   out = (uint16_t)n;
   return true;
+}
+
+bool parse_rail(std::vector<std::string> &tok, Event &ev) {
+  if (tok.size() < 4) return false;
+  for (size_t i = 2; i < tok.size(); ++i)
+    for (char &c : tok[i]) c = (char)toupper((unsigned char)c);
+  if (tok[2] != "L" && tok[2] != "R") return false;
+  ev.right = tok[2] == "R";
+  const auto &op = tok[3];
+  if (op == "ATTACH" || op == "DETACH") {
+    ev.on = op == "ATTACH";
+    return tok.size() == 4;
+  }
+  if (op == "STICK") {
+    ev.action = RailAction::Stick;
+    return tok.size() == 6 && decimal(tok[4], 4095, ev.x) && decimal(tok[5], 4095, ev.y);
+  }
+  if (op == "BATTERY") {
+    ev.action = RailAction::Battery;
+    return tok.size() == 5 && decimal(tok[4], 4, ev.x);
+  }
+  if (tok.size() != 5 || (tok[4] != "ON" && tok[4] != "OFF")) return false;
+  for (auto &button : joycon_buttons[ev.right]) {
+    if (op == button.name) {
+      ev.action = RailAction::Button;
+      ev.mask = button.mask;
+      ev.on = tok[4] == "ON";
+      return true;
+    }
+  }
+  return false;
+}
+
+void apply_rail(EmuState &state, const Event &ev) {
+  auto &rail = state.joycons[ev.right];
+  switch (ev.action) {
+  case RailAction::Attach: state.set_joycon_attached(ev.right, ev.on); break;
+  case RailAction::Button:
+    if (ev.on) rail.buttons |= ev.mask;
+    else rail.buttons &= ~ev.mask;
+    break;
+  case RailAction::Stick: rail.x = ev.x; rail.y = ev.y; break;
+  case RailAction::Battery: rail.battery = (uint8_t)ev.x; break;
+  }
+  printf("[input-script] %s @%llu us (UART-%c %s)\n", ev.data.c_str(),
+         (unsigned long long)state.emu_usec, ev.right ? 'B' : 'C',
+         rail.attached ? "Joy-Con" : "console");
 }
 
 // Expand the small escape set we accept in a literal UART payload.
@@ -213,16 +274,24 @@ bool parse_text(const std::string &text) {
       return false;
     }
 
-    if (ev.key == Key::WaitUart) {
-      uint16_t timeout;
-      if (tok.size() < 4 || !decimal(tok[2], 65535, timeout) || !timeout) {
-        fprintf(stderr, "[input-script] entry %d: expected WAIT_UART <1..65535 ms> <marker>\n", lineno);
-        return false;
+    if (ev.key == Key::JoyCon || ev.key == Key::WaitUart) {
+      if (ev.key == Key::JoyCon) {
+        if (!parse_rail(tok, ev)) {
+          fprintf(stderr, "[input-script] entry %d: invalid Joy-Con event '%s'\n", lineno, raw.c_str());
+          return false;
+        }
+        ev.data = raw.substr(raw.find(tok[1]));
+      } else {
+        uint16_t timeout;
+        if (tok.size() < 4 || !decimal(tok[2], 65535, timeout) || !timeout) {
+          fprintf(stderr, "[input-script] entry %d: expected WAIT_UART <1..65535 ms> <marker>\n", lineno);
+          return false;
+        }
+        ev.until_us = ev.at_us + timeout * 1000ULL;
+        size_t pos = raw.find(tok[2], raw.find(tok[1]) + tok[1].size()) + tok[2].size();
+        ev.data = raw.substr(raw.find_first_not_of(" \t", pos));
+        ev.data.erase(ev.data.find_last_not_of(" \t\r") + 1);
       }
-      ev.until_us = ev.at_us + timeout * 1000ULL;
-      size_t pos = raw.find(tok[2], raw.find(tok[1]) + tok[1].size()) + tok[2].size();
-      ev.data = raw.substr(raw.find_first_not_of(" \t", pos));
-      ev.data.erase(ev.data.find_last_not_of(" \t\r") + 1);
       prev_release_us = ev.at_us;
       g_events.push_back(ev);
       continue;
@@ -331,11 +400,15 @@ void input_script_tick(EmuState &state) {
     // Events are ordered by press time; stop at the first future one.
     if (!ev.pressed && now < ev.at_us) break;
 
-    if (ev.key == Key::WaitUart) {
-      if (!ev.matched && now < ev.until_us) break;
-      g_pause_us += std::min(now, ev.until_us) - ev.at_us;
-      printf("[input-script] WAIT_UART %s @%llu us\n",
-             ev.matched ? "matched" : "timeout", (unsigned long long)state.emu_usec);
+    if (ev.key == Key::WaitUart || ev.key == Key::JoyCon) {
+      if (ev.key == Key::WaitUart) {
+        if (!ev.matched && now < ev.until_us) break;
+        g_pause_us += std::min(now, ev.until_us) - ev.at_us;
+        printf("[input-script] WAIT_UART %s @%llu us\n",
+               ev.matched ? "matched" : "timeout", (unsigned long long)state.emu_usec);
+      } else {
+        apply_rail(state, ev);
+      }
       if (++g_done == g_events.size()) printf("[input-script] sequence complete\n");
       fflush(stdout);
       continue;
@@ -394,6 +467,11 @@ void input_script_tick(EmuState &state) {
       break;
     }
     if (ev.key == Key::Uart || ev.key == Key::UartFile) {
+      if (state.uart_rail(1)) {
+        fprintf(stderr, "[input-script] %s skipped: right Joy-Con owns UART-B\n", key_name(ev.key));
+        if (++g_done == g_events.size()) printf("[input-script] sequence complete\n");
+        continue;
+      }
       if (now >= ev.at_us && !ev.pressed) {
         std::string bytes = ev.data;
         if (ev.key == Key::UartFile) {

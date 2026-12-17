@@ -463,7 +463,7 @@ static int gpio_h_float(EmuState *state, int pin) {
   if (pin == 5)
     return bt_host_wake(state) ? 1 : 0; // BT_HOST_WAKE, chip-side pull-up
   if (pin == 6)
-    return 1; // Joy-Con right attach: active low, and nothing is plugged in
+    return !state->joycons[1].attached; // PH6, active low
   return 0;
 }
 
@@ -584,14 +584,12 @@ uint32_t gpio_read(EmuState *state, uint64_t addr) {
     return v;
   }
 
-  // Port E IN (bank 1, port 0). PE6 is the left Joy-Con rail's attach line,
-  // active low, as PH6 is the right one's: nothing is plugged in, so it reads
-  // high while undriven. Mirroring OUT answered 0, a Joy-Con on the left rail,
-  // and bdk's driver took UART-C over for good. The rest mirror OUT.
+  // Port E IN. PE6 is active low when the Tegra is not driving it.
   if (offset == 0x130) {
     uint32_t v = mmio_regs.get(addr - 0x10);
-    if (!(mmio_regs.get(GPIO_BASE + 0x110) & (1u << 6)))
-      v |= 1u << 6;
+    constexpr uint32_t detect = 1u << 6;
+    if (!(gpio_reg(GPIO_BASE + 0x100) & gpio_reg(GPIO_BASE + 0x110) & detect))
+      v = state->joycons[0].attached ? v & ~detect : v | detect;
     return v;
   }
 
@@ -2418,6 +2416,10 @@ uint32_t misc_read(EmuState *state, uint64_t addr) {
     // (POR completion, RTS_N) before answering.
     if (port == UART_D)
       bt_uart_sync(state);
+    if (auto *rail = state->uart_rail(port)) {
+      if (!(up.mcr & 0x10))
+        joycon_tick(*rail, state->emu_usec, state->uart_rx_fifo[port]);
+    }
 
     if (offset == 0x14) {
       // LSR: THRE | TMTY (0x60) always ready -- bdk's uart_wait_xfer spins on
@@ -4950,6 +4952,11 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
   UartPort &up = uart_ports[port];
   uint32_t ubase = uart_bases[port];
   bool dlab = mmio_regs.get(ubase + 0x0C) & 0x80;
+  auto *rail = state->uart_rail(port);
+  // An RX_CLR or a new command may precede the next status read. Deliver
+  // any earlier replies first, according to guest time.
+  if (rail && !(up.mcr & 0x10))
+    joycon_tick(*rail, state->emu_usec, state->uart_rx_fifo[port]);
 
   if (offset == 0x00 && dlab) {
     up.divisor = (uint16_t)((up.divisor & 0xFF00) | (val & 0xFF));
@@ -4959,12 +4966,9 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
     up.ier = (uint8_t)val;
   } else if (offset == 0x08) {
     up.fcr = (uint8_t)val;
-    // FCR. RX_CLR is honoured only on the BT port, where the receive FIFO is
-    // fed by an emulated device and dropping it is exactly what the hardware
-    // does. On the console ports that FIFO models a human at a terminal, and
-    // bdk's uart_init() issues an unconditional RX_CLR - which would silently
-    // eat scripted keystrokes.
-    if (port == UART_D && (val & 0x02))
+    // Honour RX_CLR for attached devices. On console ports the unconditional
+    // RX_CLR in bdk's uart_init() would otherwise eat scripted keystrokes.
+    if ((val & 0x02) && (port == UART_D || rail))
       state->uart_rx_fifo[port].clear();
   } else if (offset == 0x10) {
     uint8_t old_mcr = up.mcr;
@@ -4988,6 +4992,13 @@ static void uart_write(EmuState *state, uint64_t address, uint32_t val) {
     // desyncs on the A5 5A 00 FF test pattern - and it must not reach the TX
     // log either, since it is not something the payload actually transmitted.
     state->uart_rx_fifo[port].push_back(b);
+    return;
+  }
+
+  // Wired Joy-Con packets use the pins exclusively. Keep the console
+  // text history clean while a controller owns this port.
+  if (rail) {
+    joycon_tx(*rail, b, state->emu_usec);
     return;
   }
 
@@ -5358,6 +5369,8 @@ void mmio_soft_reset(EmuState *state, bool power_cycle) {
     u = UartPort();
   for (auto &fifo : state->uart_rx_fifo)
     fifo.clear();
+  for (auto &rail : state->joycons)
+    joycon_reset(rail);
   bt_chip = BtChip();
   codec_regs.clear();
 

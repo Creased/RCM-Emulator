@@ -99,6 +99,13 @@ void build_ui(EmuState *state)
 
     // --- Send line + shortcuts ---
     ImGui::Separator();
+    if (auto *rail = state->uart_rail(g_port)) {
+        ImGui::TextWrapped("The %s Joy-Con owns this UART. Detach it in the "
+                           "Wired Joy-Cons section of the configuration window (M) to send text.",
+                           rail->right ? "right" : "left");
+        ImGui::End();
+        return;
+    }
     bool focus_input = false;
     if (ImGui::InputText("##send", g_send_buf, sizeof(g_send_buf),
                          ImGuiInputTextFlags_EnterReturnsTrue)) {

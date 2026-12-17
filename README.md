@@ -228,7 +228,7 @@ initialisation.
 ## Tests
 
 ```bash
-make test                                   # CPU, SE, USB and display (arm-none-eabi-gcc, AArch64 GCC, Python 3)
+make test                                   # CPU, SE, USB, display and Joy-Cons (arm-none-eabi-gcc, AArch64 GCC, Python 3)
 tests/hwtest/build.sh build-hwtest          # build hwtest-rcm (+ gcc-aarch64-linux-gnu)
 tests/hwtest/run.sh ./rcm_emu build-hwtest/hwtest-rcm/build/hwtest.bin
 ```
@@ -246,12 +246,16 @@ additional input files. Logs stay under `tests/`.
 - **Display** compares all pixels of six stock frames, six with explicit
   display startup and VIC configuration, and two with CPU-written tiled
   input. Portable cases 3–5 also check raw VIC output before scanout.
+- **[Wired Joy-Cons](tests/joycon/)** tests the serial protocol, GPIO,
+  loopback, controller input, disconnects and UART console ownership in an
+  ARM guest. A host test checks the exact timing of delayed replies and
+  unplugging one side during a transfer.
 
 The separate hwtest sweep checks the CPU0-driven Wi-Fi probe and other
 hardware diagnostics. It waits up to 9.5 seconds of guest time for UART-B
 to print `[boot] launcher enter`, then presses Power 500 ms later. With no
 marker it presses Power at 10 seconds. Set `HWTEST_INPUT="3000 P"` to force
-the original timing.
+the original timing. Leave the right Joy-Con detached for UART-B diagnostics.
 
 ### Comparing portable guests
 
@@ -338,14 +342,47 @@ maps each user-facing decoded value back to the chip's raw register format
 is in [t210/mmio.cpp](t210/mmio.cpp). Each encoder mirrors a corresponding
 `*_get_property()` formula in the Hekate `bdk/power/` tree.
 
+## Wired Joy-Cons
+
+Both rails start detached. Use `--joycon left`, `right`, `both` or `none`,
+or open **M → Wired Joy-Cons** to attach controllers, hold buttons, move
+sticks and set battery levels. The controls are session-local. The left
+rail uses UART-C and PE6, the right uses UART-B and PH6. Both detect lines
+are active low. An attached controller owns its UART until detached. This
+disables console injection on that port and hides its binary traffic.
+UART-D still serves Bluetooth.
+
+```bash
+./rcm_emu payload.bin --joycon both --input-script "8000 JC R B ON, +180 JC R B OFF"
+```
+
+In an input script, `JC L` or `JC R` selects the controller. Changes take
+effect at the scheduled time and last until another event or UI edit.
+
+| Action | Example | Values |
+|---|---|---|
+| Attach or unplug | `0 JC L ATTACH` | `ATTACH`, `DETACH` |
+| Hold or release | `+200 JC R A OFF` | Button name followed by `ON` or `OFF` |
+| Stick | `+0 JC L STICK 2048 2048` | X and Y from 0 to 4095, centered at 2048, positive Y up |
+| Battery | `+0 JC R BATTERY 3` | 0 empty through 4 full |
+
+Both sides have `SL` and `SR`. The left also has `UP DOWN LEFT RIGHT L ZL MINUS LSTICK CAPTURE`.
+The right also has `A B X Y R ZR PLUS RSTICK HOME`. See the
+[Nyx navigation script](tests/joycon/nyx.txt) for a longer example.
+
+The model provides synthetic factory calibration, colors and controller
+identity. Motion samples represent a stationary pad. Rumble commands are
+acknowledged without driving a motor. The
+[rail protocol reference](https://github.com/alula/tegra_slopemu/blob/324cc32a16899d700e7e5e66bf3660f88b1cc398/hw/arm/tegra2/joycon/joycon.c)
+and Hekate's wired driver informed the [local implementation](t210/joycon_rail.cpp).
+
 ## UART console
 
 Press `C` in the main window to open a third SDL window that exposes the
 Tegra UART block. It lets you:
 
 - Pick which port (UART_A..UART_E) to inspect from a combo box. The TX
-  history pane shows every byte the payload has written to that port's
-  THR (Transmit Holding Register), auto-scrolled.
+  history pane scrolls through printable console output.
 - Type bytes into the input line and "Send" them; they land in the
   emulator's RX FIFO so the next CPU-side `uart_recv()` returns them.
   Useful for paged probes that ask the user for input over UART (e.g.
@@ -360,7 +397,8 @@ needed.
 
 The script event `0 WAIT_UART 9500 [boot] launcher enter, +500 P` pauses
 the script clock for a UART-B text marker or the timeout in milliseconds
-(1–65535). Subsequent times include that pause.
+(1–65535). Subsequent times include that pause. While the right controller
+is attached, `UART` and `UARTFILE` log a warning and skip injection.
 
 ## Controls
 
@@ -382,6 +420,7 @@ the script clock for a UART-B text marker or the timeout in milliseconds
 | Flag                  | Argument      | Purpose                                                   |
 | --------------------- | ------------- | --------------------------------------------------------- |
 | `--sd`                | `sd.img`      | Back the SD card (SDMMC1) with this raw FAT32 image. Without it (and with no `sd.img` in the working directory) the slot is empty. |
+| `--joycon`            | `none`, `left`, `right`, `both` | Attach wired controllers at startup. Defaults to `none`. |
 | `--boot0`             | `BOOT0`       | eMMC BOOT0 partition file (SDMMC4).                       |
 | `--rawnand`           | `rawnand.bin` | eMMC GPP partition prefix (auto-detects `.00`, `.01`, …). |
 | `--prod-keys`         | `prod.keys`   | Override BIS keys from a Lockpick-style key file.         |
@@ -405,7 +444,7 @@ flowchart LR
     root --> t210["t210/<br/>(SoC peripheral models)"]
     root --> display["display/"]
     root --> linux["linux/<br/>kernel boot: boot.c, shim.S, run.sh"]
-    root --> tests["tests/<br/>ccplex/, kernelcpu/, se/, usb/, display/, hwtest/"]
+    root --> tests["tests/<br/>ccplex/, kernelcpu/, se/, usb/, display/, joycon/, hwtest/"]
 
     t210 --> mmio["mmio.{h,cpp}<br/>memory_map.h<br/>regcache.h, tegra_bl.h"]
     t210 --> cpus["bpmp.{h,cpp} BPMP clock<br/>ccplex.{h,cpp} CPU0 (A57)<br/>gic.{h,cpp} GIC-400"]

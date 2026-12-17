@@ -117,6 +117,13 @@ KERNEL_PAYLOADS = tests/kernelcpu/payload.bin tests/kernelcpu/payload_portable.b
 $(KERNEL_PAYLOADS): tests/kernelcpu/build.sh tests/kernelcpu/payload.c tests/kernelcpu/cpu0.S tests/kernelcpu/link.ld
 	sh tests/kernelcpu/build.sh $(if $(findstring _portable,$@),portable)
 
+tests/joycon/transport: tests/joycon/transport.cpp t210/joycon_rail.o t210/joycon_rail.h
+	$(CXX) $(CXXFLAGS) -o $@ $< t210/joycon_rail.o
+
+tests/joycon/payload.bin: tests/joycon/payload.c tests/ccplex/link.ld
+	$(TEST_CC) $(TEST_CFLAGS) -T tests/ccplex/link.ld -o tests/joycon/payload.elf $<
+	$(TEST_OBJCOPY) -O binary tests/joycon/payload.elf $@
+
 tests/se/payload.bin: tests/se/payload.c tests/se/vectors.h tests/se/link.ld
 	$(TEST_CC) $(TEST_CFLAGS) -T tests/se/link.ld -o tests/se/payload.elf $<
 	$(TEST_OBJCOPY) -O binary tests/se/payload.elf $@
@@ -139,18 +146,22 @@ tests/display/payload_%.bin: tests/display/payload.c tests/display/link.ld
 	    -T tests/display/link.ld -o tests/display/payload_$*.elf $<
 	$(TEST_OBJCOPY) -O binary tests/display/payload_$*.elf $@
 
-test: $(OUTPUT) tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) $(DISPLAY_PAYLOADS)
+test: $(OUTPUT) tests/ccplex/payload.bin $(KERNEL_PAYLOADS) tests/se/payload.bin $(USB_PAYLOADS) $(DISPLAY_PAYLOADS) tests/joycon/payload.bin tests/joycon/transport
 	sh tests/ccplex/run.sh ./$(OUTPUT) tests/ccplex/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload.bin
 	sh tests/kernelcpu/run.sh ./$(OUTPUT) tests/kernelcpu/payload_portable.bin portable
 	sh tests/se/run.sh ./$(OUTPUT) tests/se/payload.bin
 	sh tests/usb/run.sh ./$(OUTPUT) tests/usb
 	sh tests/display/run.sh ./$(OUTPUT) tests/display
+	./tests/joycon/transport
+	sh tests/joycon/run.sh ./$(OUTPUT) tests/joycon/payload.bin
 
 clean:
 	rm -f $(OUTPUT) $(OBJS) $(OBJS:.o=.d) \
 	      tests/ccplex/payload.elf tests/ccplex/payload.bin tests/ccplex/out.log tests/ccplex/out_fault_*.log \
 	      $(KERNEL_PAYLOADS) tests/kernelcpu/out.log tests/kernelcpu/out_portable.log \
+	      tests/joycon/payload.elf tests/joycon/payload.bin tests/joycon/out.log \
+	      tests/joycon/transport tests/joycon/transport.d \
 	      tests/se/payload.elf tests/se/payload.bin tests/se/out.log \
 	      tests/usb/payload_*.elf tests/usb/payload_*.bin tests/usb/out_*.log \
 	      tests/display/payload_*.elf tests/display/payload_*.bin \

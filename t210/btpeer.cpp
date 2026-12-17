@@ -1,5 +1,6 @@
 // Fake Bluetooth controllers for the CYW4356 model. See btpeer.h.
 #include "btpeer.h"
+#include "joycon_hid.h"
 #include "../emu_state.h"
 
 #include <cmath>
@@ -127,16 +128,12 @@ void input_now(uint64_t t, uint8_t *btn3, uint8_t *sticks6) {
   uint64_t step = t / kPressUs;
   if (t % kPressUs < kPressUs / 2)
     b = 1u << bits[step % nbits];
-  btn3[0] = (uint8_t)b;
-  btn3[1] = (uint8_t)(b >> 8);
-  btn3[2] = (uint8_t)(b >> 16);
+  joycon_pack_buttons(btn3, b);
   double a = (double)(t % 2000000) / 2000000.0 * 6.2831853;
   auto pack = [](uint8_t *o, double ang, bool on) {
     uint16_t x = on ? (uint16_t)(0x800 + 0x500 * cos(ang)) : 0x800;
     uint16_t y = on ? (uint16_t)(0x800 + 0x500 * sin(ang)) : 0x800;
-    o[0] = (uint8_t)x;
-    o[1] = (uint8_t)((x >> 8) | (y << 4));
-    o[2] = (uint8_t)(y >> 4);
+    joycon_pack_stick(o, x, y);
   };
   pack(sticks6, a, p.type != 2);         // left stick: Pro and left Joy-Con
   pack(sticks6 + 3, -a, p.type != 1);    // right stick: Pro and right Joy-Con

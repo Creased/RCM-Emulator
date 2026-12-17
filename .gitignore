@@ -1,6 +1,7 @@
 # Build artifacts
 rcm_emu
 rcm_emu.exe
+tests/joycon/transport
 *.o
 *.d
 *.elf
