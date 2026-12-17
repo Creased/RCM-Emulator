@@ -972,9 +972,11 @@ The scheduler keeps advancing time with CPU0 off if another A57 is online.
 The GIC distributor tracks the originating CPU of each software interrupt,
 routes shared IRQs by target mask and banks private interrupts by CPU.
 `CPU_OFF` stops only its caller. Restart resets that core's private state.
-The separate Unicorn engines have no shared exclusive monitor, so a guest
-depending on cross-core exclusive accesses can behave differently from
-hardware.
+Each Unicorn engine has its own exclusive monitor. After another A57 runs,
+the scheduler executes `CLREX` on the returning engine in its private
+trampoline. This rejects even a store that changed and restored the value
+between `LDXR` and `STXR`. The guest may have to retry after an unrelated
+store. The trampoline runs outside guest time and interrupt accounting.
 
 **Release.** The model shadows the registers the boot sequence writes.
 `RST_CPUG_CMPLX` starts at its TRM reset value, `0x2000feef`, and the core

@@ -114,6 +114,8 @@ static constexpr uint64_t NS_PER_BUS_ACCESS = 250;
 // outside the Tegra's, so it can never alias anything a payload can reach.
 static constexpr uint64_t RESET_TRAMPOLINE = 0x10000000000ULL;
 static constexpr uint32_t A64_ERET = 0xD69F03E0;
+static constexpr uint64_t CLEAR_EXCLUSIVE = RESET_TRAMPOLINE + 4;
+static constexpr uint32_t A64_CLREX = 0xD5033F5F;
 static constexpr uint32_t A64_WFE = 0xD503205F;
 static constexpr uint32_t A64_WFI = 0xD503207F;
 static constexpr uint64_t PSTATE_EL3H_DAIF = 0x3CD;
@@ -153,6 +155,7 @@ struct Core {
   uint64_t block_pc = 0;   // a synchronous fault can interrupt it partway
   bool wfe_next = false;   // the block now executing ends in WFE/WFI
   bool in_run = false;
+  bool clearing_exclusive = false;
   bool kill_pending = false;
   bool reset_pending = false;
   const char *kill_reason = nullptr;
@@ -598,6 +601,11 @@ void commit_pending() {
 // the next slice picks it up again.
 void hook_block(uc_engine *uc, uint64_t address, uint32_t size, void *) {
   Core &m = cores[current_cpu];
+  if (m.clearing_exclusive) {
+    if (address != CLEAR_EXCLUSIVE)
+      uc_emu_stop(uc);
+    return;
+  }
   commit_pending();
   if (m.wfe_next) {
     // The block that just ran ended in WFE/WFI: the core sleeps until
@@ -955,6 +963,10 @@ bool instruction_abort(uc_engine *uc, uint64_t pc) {
 
 void hook_intr(uc_engine *uc, uint32_t intno, void *) {
   Core &m = cores[current_cpu];
+  if (m.clearing_exclusive) {
+    uc_emu_stop(uc);
+    return;
+  }
   // Unicorn does not deliver guest exceptions (see the reset-entry note).
   // SMC is answered here (PSCI). BRK, undefined instructions and verified
   // data aborts enter EL1's vectors. Unknown exceptions stop the core.
@@ -1050,6 +1062,7 @@ bool start_core(EmuState *state, unsigned id, uint64_t entry,
   }
   mmio_map_bus(uc, state);
   uc_mem_write(uc, RESET_TRAMPOLINE, &A64_ERET, sizeof(A64_ERET));
+  uc_mem_write(uc, CLEAR_EXCLUSIVE, &A64_CLREX, sizeof(A64_CLREX));
   state->writes.physical(RESET_TRAMPOLINE, sizeof(A64_ERET));
   track_cpu_stores(uc, state->writes, state->dram_high_ptr != nullptr);
 
@@ -1309,6 +1322,38 @@ bool ccplex_any_running() {
   return false;
 }
 
+// Each Unicorn engine has a private exclusive monitor. A sibling can write
+// a value and restore it between LDXR and STXR, defeating a value comparison.
+// Conservatively discard the reservation on a switch. A guest retry loop
+// can tolerate a spurious failure and uninterrupted pairs stay on the fast path.
+static bool clear_exclusive(Core &m) {
+  uc_engine *uc = m.uc;
+  uint64_t ps = 0, end = 0;
+  uc_reg_read(uc, UC_ARM64_REG_PSTATE, &ps);
+#ifdef CCPLEX_CPU_MMU
+  // The private page has no mapping in a guest's stage-1 tables. Use EL3
+  // for just CLREX. A CP_REG write refreshes Unicorn's cached PSTATE flags.
+  uint64_t sctlr = cp_read(uc, 3, 6, 1, 0, 0);
+  uint64_t masked = PSTATE_EL3H_DAIF;
+  uc_reg_write(uc, UC_ARM64_REG_PSTATE, &masked);
+  cp_write(uc, 3, 6, 1, 0, 0, sctlr & ~1ULL);
+  if (sctlr & 1)
+    uc_ctl_flush_tlb(uc);
+#endif
+  m.clearing_exclusive = true;
+  uc_err err = uc_emu_start(uc, CLEAR_EXCLUSIVE, CLEAR_EXCLUSIVE + 4, 0, 0);
+  m.clearing_exclusive = false;
+  uc_reg_read(uc, UC_ARM64_REG_PC, &end);
+#ifdef CCPLEX_CPU_MMU
+  uc_reg_write(uc, UC_ARM64_REG_PSTATE, &ps);
+  cp_write(uc, 3, 6, 1, 0, 0, sctlr);
+  if (sctlr & 1)
+    uc_ctl_flush_tlb(uc);
+#endif
+  uc_reg_write(uc, UC_ARM64_REG_PC, &m.pc);
+  return err == UC_ERR_OK && end == CLEAR_EXCLUSIVE + 4;
+}
+
 static void run_core(EmuState *state, unsigned id, uint64_t target) {
   Core &m = cores[id];
   if (m.power != Power::Running || m.ns >= target)
@@ -1319,6 +1364,11 @@ static void run_core(EmuState *state, unsigned id, uint64_t target) {
   }
   current_cpu = id;
   gic_select_cpu(id);
+  if (cluster.last_cpu != id && m.retired && !clear_exclusive(m)) {
+    printf("[ccplex] CPU%u failed to clear its exclusive monitor\n", id);
+    m.power = Power::Hung;
+    return;
+  }
 
   // BUS_CPU0 identifies any CCPLEX master. The selected engine supplies
   // its local time to MMIO, then restores the BPMP's time after its slice.

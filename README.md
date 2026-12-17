@@ -321,7 +321,8 @@ An AArch64 guest can use PSCI `CPU_ON` over SMC to start cores 1–3 at
 EL1h with the supplied context in x0. Each core has its own generic timers,
 GIC CPU interface and private interrupts. The four engines share RAM and
 take turns in core order. `CPU_OFF` parks the caller and `AFFINITY_INFO`
-reports whether a core is online.
+reports whether a core is online. [The atomics test](tests/atomics/cpu0.S)
+checks a write that restores the original value and 1,024 shared increments.
 
 ### Audio processor
 
@@ -723,8 +724,9 @@ For implementation details, see [DESIGN.md](DESIGN.md).
 
 ## Limitations
 
-- **Multicore execution.** The A57s run in bounded slices. Separate Unicorn
-  engines lack a shared exclusive monitor and hardware cache coherence.
+- **Multicore execution.** The A57s run in bounded slices. A core switch
+  clears exclusive reservations, so `STXR` may fail even when a sibling
+  wrote to an unrelated address. Hardware cache coherence is approximate.
   An unhandled guest exception stops the affected core with a diagnostic.
 - **Subset of MMIO (Memory-Mapped I/O).** Peripherals are modelled to the depth
   required by the payloads above. New payloads may exercise registers that fall

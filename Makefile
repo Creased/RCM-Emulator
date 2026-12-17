@@ -277,9 +277,13 @@ tests/smp/gic: tests/smp/gic.cpp t210/gic.o
 tests/smp/payload.bin: tests/smp/build.sh tests/smp/payload.c tests/smp/cpu0.S tests/ccplex/link.ld
 	sh tests/smp/build.sh
 
-test-smp: $(OUTPUT) tests/smp/gic tests/smp/payload.bin
+tests/atomics/payload.bin: tests/atomics/build.sh tests/atomics/cpu0.S tests/atomics/payload.c tests/smp/build.sh tests/smp/payload.c tests/ccplex/link.ld
+	sh tests/atomics/build.sh
+
+test-smp: $(OUTPUT) tests/smp/gic tests/smp/payload.bin tests/atomics/payload.bin
 	./tests/smp/gic
 	sh tests/smp/run.sh ./$(OUTPUT) tests/smp/payload.bin
+	sh tests/atomics/run.sh ./$(OUTPUT) tests/atomics/payload.bin
 
 test-adsp: $(OUTPUT) tests/adsp/payload.bin
 	sh tests/adsp/run.sh ./$(OUTPUT) tests/adsp/payload.bin
@@ -309,6 +313,7 @@ clean:
 	      tests/writes/pages tests/writes/pages.d tests/writes/payload.elf tests/writes/payload.bin tests/writes/out_*.log \
 	      tests/lp0/state tests/lp0/state.d tests/lp0/payload.elf tests/lp0/payload.bin tests/lp0/out_*.log \
 	      tests/smp/gic tests/smp/gic.d tests/smp/payload.bin tests/smp/out_*.log \
+	      tests/atomics/payload.bin tests/atomics/out_*.log \
 	      tests/adsp/payload.elf tests/adsp/payload.bin tests/adsp/out.log \
 	      tests/i2c/payload.elf tests/i2c/payload.bin tests/i2c/out.log \
 	      tests/tmr/payload.elf tests/tmr/payload.bin tests/tmr/out.log \

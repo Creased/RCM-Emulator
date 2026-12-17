@@ -87,6 +87,7 @@ jobs:
             tests/writes/out_*.log
             tests/lp0/out_*.log
             tests/smp/out_*.log
+            tests/atomics/out_*.log
             tests/adsp/out.log
             tests/i2c/out.log
             tests/tmr/out.log
